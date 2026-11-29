@@ -21,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from sweetsoft.api_errors import APIError, CORRELATION_ID_HEADER, install_error_handling, validation_details
+from sweetsoft.api_models import Error, Health, Run, RunList, ToolList
 from sweetsoft.core.dispatcher import Dispatcher, recover_after_restart
 from sweetsoft.core.errors import InvalidTransition
 from sweetsoft.core.job import Job, JobState
@@ -37,6 +38,8 @@ log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 100 * 1024 * 1024
 IDEMPOTENCY_KEY_PATTERN = r"^[!-~]+$"
 RUN_ID_PARAMETER = {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+CORRELATION_HEADER = {CORRELATION_ID_HEADER: {"schema": {"type": "string"}}}
+RUN_CREATION_HEADERS = {**CORRELATION_HEADER, "Location": {"schema": {"type": "string"}}}
 
 
 class CreateRunRequest(BaseModel):
@@ -98,8 +101,11 @@ app = FastAPI(title="Sweet Soft", lifespan=lifespan)
 install_error_handling(app)
 
 
-def error_statuses(*statuses: int) -> dict:
-    return {status: {"description": "Ошибка API"} for status in statuses}
+def api_responses(*errors: int) -> dict:
+    return {
+        200: {"headers": CORRELATION_HEADER},
+        **{status: {"model": Error, "headers": CORRELATION_HEADER} for status in errors},
+    }
 
 
 def run_summary(job: StoredJob) -> dict:
@@ -147,6 +153,9 @@ def require_json_value(value: str) -> None:
 
 
 async def read_run_request(request: Request) -> CreateRunRequest:
+    media_type = request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise APIError(415, "unsupported_media_type", "Ожидается Content-Type: application/json")
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MAX_BODY_BYTES:
@@ -174,8 +183,8 @@ def create_queued_job(
     correlation_id: str,
     key: str | None,
 ) -> tuple[bool, StoredJob]:
-    store.check_health()
     if key is not None:
+        store.check_health()
         canonical = json.dumps(payload.model_dump(), sort_keys=True, separators=(",", ":"))
         request_hash = hashlib.sha256(canonical.encode()).hexdigest()
         previous = store.find_by_key(key, request_hash)
@@ -185,6 +194,8 @@ def create_queued_job(
     errors = registry.get(payload.tool).validate(payload.params)
     if errors:
         raise APIError.invalid_params([ParamError(f"params.{err.field}", err.message) for err in errors])
+    if key is None:
+        store.check_health()
 
     job = Job.create(payload.tool, payload.params, correlation_id)
     job.enqueue(correlation_id)
@@ -195,8 +206,19 @@ def create_queued_job(
 
 
 @app.post(
-    "/runs", operation_id="createRun", tags=["runs"], status_code=201,
-    responses={200: {"description": "Повтор запроса"}, **error_statuses(409, 413, 422, 500, 503)},
+    "/runs", operation_id="createRun", tags=["runs"], status_code=201, response_model=Run,
+    responses={
+        **api_responses(409, 413, 415, 422, 500, 503),
+        201: {"headers": RUN_CREATION_HEADERS},
+        200: {
+            "model": Run,
+            "description": "Повтор запроса",
+            "headers": {
+                **RUN_CREATION_HEADERS,
+                "Idempotent-Replayed": {"schema": {"type": "string", "const": "true"}},
+            },
+        },
+    },
     openapi_extra={"requestBody": {
         "required": True, "content": {"application/json": {"schema": CreateRunRequest.model_json_schema()}},
     }},
@@ -222,7 +244,10 @@ async def create_run(
     return JSONResponse(await run_in_threadpool(run_payload, job), 201 if created else 200, headers)
 
 
-@app.get("/runs", operation_id="listRuns", tags=["runs"], responses=error_statuses(422, 500, 503))
+@app.get(
+    "/runs", operation_id="listRuns", tags=["runs"],
+    response_model=RunList, responses=api_responses(422, 500, 503),
+)
 def list_runs(
     request: Request,
     status: JobState | None = None,
@@ -230,6 +255,8 @@ def list_runs(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict:
+    if tool is not None and "\x00" in tool:
+        raise APIError.invalid_params([ParamError("query.tool", "Имя Tool содержит нулевой символ")])
     store = request.app.state.job_store
     store.check_health()
     total, items = store.list_runs(state=status, tool=tool, limit=limit, offset=offset)
@@ -247,7 +274,8 @@ def normalized_run_id(run_id: str) -> str:
 
 
 @app.get(
-    "/runs/{run_id}", operation_id="getRun", tags=["runs"], responses=error_statuses(404, 500, 503),
+    "/runs/{run_id}", operation_id="getRun", tags=["runs"],
+    response_model=Run, responses=api_responses(404, 500, 503),
     openapi_extra={"parameters": [RUN_ID_PARAMETER]},
 )
 def get_run(request: Request) -> dict:
@@ -263,7 +291,7 @@ def get_run(request: Request) -> dict:
 
 @app.post(
     "/runs/{run_id}/cancel", operation_id="cancelRun", tags=["runs"],
-    responses=error_statuses(404, 409, 500, 503),
+    response_model=Run, responses=api_responses(404, 409, 500, 503),
     openapi_extra={"parameters": [RUN_ID_PARAMETER]},
 )
 def cancel_run(request: Request) -> dict:
@@ -280,7 +308,7 @@ def cancel_run(request: Request) -> dict:
     return run_payload(job)
 
 
-@app.get("/tools", operation_id="listTools", tags=["tools"], responses=error_statuses(500))
+@app.get("/tools", operation_id="listTools", tags=["tools"], response_model=ToolList, responses=api_responses(500))
 def list_tools(request: Request) -> dict:
     return {"items": [
         {"name": tool.name, "description": tool.description}
@@ -288,7 +316,7 @@ def list_tools(request: Request) -> dict:
     ]}
 
 
-@app.get("/health", operation_id="getHealth", tags=["service"], responses=error_statuses(500, 503))
+@app.get("/health", operation_id="getHealth", tags=["service"], response_model=Health, responses=api_responses(500, 503))
 def get_health(request: Request) -> dict:
     request.app.state.job_store.check_health()
     return {"status": "ok", "checks": {"db": "ok"}}

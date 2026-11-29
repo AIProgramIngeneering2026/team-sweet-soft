@@ -28,6 +28,7 @@ info:
     | 409 | `invalid_transition` | Переход запрещен жизненным циклом Job, например отмена завершенного Job |
     | 409 | `idempotency_key_conflict` | `Idempotency-Key` уже привязан к запросу с другим телом |
     | 413 | `payload_too_large` | Тело запроса больше 100 МБ |
+    | 415 | `unsupported_media_type` | Отсутствует `Content-Type: application/json` или указан другой тип |
     | 422 | `invalid_params` | Тело, query или заголовок не прошли проверку, список полей в `details` |
     | 422 | `unknown_tool` | Tool с таким именем нет в Registry |
     | 500 | `internal_error` | Непредвиденная ошибка сервиса, подробности только в логе |
@@ -64,8 +65,8 @@ paths:
         статус и результат смотрят через `GET /runs/{run_id}`.
 
         Порядок проверок:
-        1. Формат `Idempotency-Key`, размер тела, JSON и схема `CreateRunRequest`.
-           Ошибка: 413 `payload_too_large` или 422 `invalid_params`.
+        1. Формат `Idempotency-Key`, `Content-Type: application/json`, размер тела, JSON и схема `CreateRunRequest`.
+           Ошибка: 413 `payload_too_large`, 415 `unsupported_media_type` или 422 `invalid_params`.
         2. Если ключ уже привязан к Job: тело совпало, ответ 200 с этим Job;
            тело другое, ответ 409 `idempotency_key_conflict`. Дальше проверки не идут.
         3. Поиск Tool в Registry. Ошибка: 422 `unknown_tool`.
@@ -159,6 +160,20 @@ paths:
                   $ref: '#/components/examples/IdempotencyKeyConflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          description: Требуется заголовок Content-Type с типом application/json
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: unsupported_media_type
+                  message: 'Ожидается Content-Type: application/json'
+                  correlation_id: 0f6c2a9e-4b7d-4e1a-8c3f-2d5b9e7a1f00
         '422':
           description: |
             Запрос не прошел проверку, Job не создан. `invalid_params`: тело, заголовок или
@@ -243,7 +258,7 @@ paths:
         - name: tool
           in: query
           required: false
-          description: Только Job этого Tool
+          description: Только Job этого Tool. Имя с нулевым символом приводит к 422.
           schema:
             type: string
             example: series_summary
@@ -587,6 +602,7 @@ components:
         - invalid_params
         - unknown_tool
         - payload_too_large
+        - unsupported_media_type
         - idempotency_key_conflict
         - invalid_transition
         - run_not_found

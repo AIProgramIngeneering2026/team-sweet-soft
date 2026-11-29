@@ -58,19 +58,20 @@ def resolve(document, schema):
 
 def assert_response(contract, path, method, response, status):
     assert response.status_code == status, response.text
-    documented = contract["paths"][path][method]["responses"][str(status)]
-    documented = resolve(contract, documented)
-    for name in documented.get("headers", {}):
-        assert name in response.headers
-    schema = documented["content"]["application/json"]["schema"]
     data = response.json()
-    Draft202012Validator(
-        {**schema, "components": contract["components"]}, format_checker=FormatChecker()
-    ).validate(data)
+    for document in (contract, api.app.openapi()):
+        spec = resolve(document, document["paths"][path][method]["responses"][str(status)])
+        for name in spec.get("headers", {}):
+            header = resolve(document, spec["headers"][name])
+            Draft202012Validator(header["schema"]).validate(response.headers[name])
+        schema = spec["content"]["application/json"]["schema"]
+        Draft202012Validator(
+            {**schema, "components": document["components"]}, format_checker=FormatChecker()
+        ).validate(data)
     return data
 
 
-def test_openapi_routes_operation_ids_and_status_codes(contract):
+def test_openapi_routes_operation_ids_status_codes_and_response_headers(contract):
     documented = contract["paths"]
     implemented = api.app.openapi()["paths"]
     assert implemented.keys() == documented.keys()
@@ -80,6 +81,35 @@ def test_openapi_routes_operation_ids_and_status_codes(contract):
             route = implemented[path][method]
             assert route["operationId"] == operation["operationId"]
             assert route["responses"].keys() == operation["responses"].keys()
+            for code, response in operation["responses"].items():
+                assert route["responses"][code]["headers"].keys() == resolve(contract, response)["headers"].keys()
+
+
+@pytest.mark.anyio
+async def test_published_openapi_describes_run_and_validation_error(client, contract):
+    openapi = (await client.get("/openapi.json")).json()
+
+    def response_schema(document, status):
+        response = document["paths"]["/runs"]["post"]["responses"][status]
+        return resolve(document, response["content"]["application/json"]["schema"])
+
+    expected_run = response_schema(contract, "201")
+    run = response_schema(openapi, "201")
+    assert set(run["required"]) == set(expected_run["required"])
+    assert run["properties"].keys() == expected_run["properties"].keys()
+    assert run["properties"]["id"]["format"] == "uuid"
+
+    expected_error = response_schema(contract, "422")
+    error = response_schema(openapi, "422")
+    assert error["required"] == expected_error["required"]
+    expected_details = resolve(contract, expected_error["properties"]["error"])
+    details = resolve(openapi, error["properties"]["error"])
+    assert set(details["required"]) == set(expected_details["required"])
+    assert details["properties"].keys() == expected_details["properties"].keys()
+    error_codes = resolve(contract, expected_details["properties"]["code"])["enum"]
+    assert set(details["properties"]["code"]["enum"]) == set(error_codes)
+    field_error = resolve(openapi, details["properties"]["details"]["items"])
+    assert set(field_error["required"]) == {"field", "message"}
 
 
 @pytest.mark.anyio
@@ -88,7 +118,10 @@ async def test_create_read_list_and_cancel_finished_run(client, contract):
     payload = {"tool": "series_summary", "params": {"bot_name": "X", "replays": [upload(replay)]}}
     created = assert_response(
         contract, "/runs", "post",
-        await client.post("/runs", json=payload, headers={"X-Correlation-ID": "create.1"}), 201
+        await client.post("/runs", json=payload, headers={
+            "X-Correlation-ID": "create.1",
+            "Content-Type": "application/json; charset=utf-8",
+        }), 201
     )
     run_path = f"/runs/{created['id']}"
     assert created["status"] == "queued"
@@ -135,6 +168,7 @@ async def test_create_read_list_and_cancel_finished_run(client, contract):
     "method,path,request_args,documented_path,status,code,field",
     [
         ("GET", "/runs", {"params": {"limit": 101}}, "/runs", 422, "invalid_params", "query.limit"),
+        ("GET", "/runs", {"params": {"tool": "\x00"}}, "/runs", 422, "invalid_params", "query.tool"),
         ("POST", "/runs", {"json": {"tool": "missing", "params": {}}}, "/runs", 422, "unknown_tool", None),
         ("POST", "/runs", {"json": {"tool": "series_summary", "params": {"bot_name": "X", "replays": []}}},
          "/runs", 422, "invalid_params", "params.replays"),
@@ -150,6 +184,34 @@ async def test_api_errors(client, contract, method, path, request_args, document
     assert error["code"] == code
     if field:
         assert field in {detail["field"] for detail in error["details"]}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("headers", [{}, {"Content-Type": "text/plain"}])
+async def test_create_run_requires_json_content_type(client, contract, headers):
+    response = await client.post(
+        "/runs",
+        content='{"tool":"ab_compare","params":{"baseline_run_id":"first","candidate_run_id":"second"}}',
+        headers=headers,
+    )
+    error = assert_response(contract, "/runs", "post", response, 415)
+    assert error["error"]["code"] == "unsupported_media_type"
+    assert (await client.get("/runs")).json()["total"] == 0
+
+
+@pytest.mark.anyio
+async def test_create_run_without_key_validates_tool_before_accessing_database(tmp_path, monkeypatch, contract):
+    monkeypatch.delenv("SWEETSOFT_DATABASE_URL", raising=False)
+    monkeypatch.setenv("SWEETSOFT_DB_PATH", str(tmp_path / "missing.sqlite3"))
+    async with api_client() as client:
+        unknown_tool = await client.post("/runs", json={"tool": "missing", "params": {}})
+        assert assert_response(contract, "/runs", "post", unknown_tool, 422)["error"]["code"] == "unknown_tool"
+        invalid_params = await client.post("/runs", json={"tool": "ab_compare", "params": {}})
+        assert assert_response(contract, "/runs", "post", invalid_params, 422)["error"]["code"] == "invalid_params"
+        valid = await client.post("/runs", json={
+            "tool": "ab_compare", "params": {"baseline_run_id": "first", "candidate_run_id": "second"},
+        })
+        assert assert_response(contract, "/runs", "post", valid, 503)["error"]["code"] == "service_unavailable"
 
 
 @pytest.mark.anyio

@@ -120,6 +120,43 @@ class SQLJobStore:
         with self._transaction() as connection:
             return self._get(connection, job_id)
 
+    def find_by_key(self, key: str, request_hash: str) -> Job | None:
+        """Прочитать предыдущий Job до проверки параметров нового запроса."""
+        with self._transaction() as connection:
+            row = connection.execute(
+                text("SELECT * FROM jobs WHERE idempotency_key = :key"), {"key": key}
+            ).mappings().first()
+            if row is None:
+                return None
+            if row["request_hash"] != request_hash:
+                raise IdempotencyKeyConflict(row["id"])
+            return self._load(connection, row)
+
+    def list_runs(
+        self, *, state: str | None, tool: str | None, limit: int, offset: int
+    ) -> tuple[int, list[dict]]:
+        """Страница кратких сведений без чтения тела запроса и результата."""
+        filters = []
+        if state is not None:
+            filters.append("state = :state")
+        if tool is not None:
+            filters.append("tool = :tool")
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        params = {"state": state, "tool": tool, "limit": limit, "offset": min(offset, 2**63 - 1)}
+        with self._transaction() as connection:
+            total = connection.execute(text("SELECT count(*) FROM jobs" + where), params).scalar_one()
+            rows = connection.execute(
+                text(
+                    """SELECT id, tool, state AS status, created_at, error_code,
+                         COALESCE((SELECT at FROM job_transitions WHERE job_id = jobs.id
+                           ORDER BY position DESC LIMIT 1), created_at) AS updated_at
+                       FROM jobs""" + where
+                    + " ORDER BY created_at DESC, sequence DESC LIMIT :limit OFFSET :offset"
+                ),
+                params,
+            ).mappings()
+            return total, [dict(row) for row in rows]
+
     def transition(
         self,
         job_id: str,

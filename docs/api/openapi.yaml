@@ -23,6 +23,8 @@ info:
     | HTTP | `code` | Когда |
     | --- | --- | --- |
     | 404 | `run_not_found` | Job с таким id нет |
+    | 404 | `route_not_found` | Запрошенного маршрута нет |
+    | 405 | `method_not_allowed` | Маршрут не поддерживает этот HTTP-метод |
     | 409 | `invalid_transition` | Переход запрещен жизненным циклом Job, например отмена завершенного Job |
     | 409 | `idempotency_key_conflict` | `Idempotency-Key` уже привязан к запросу с другим телом |
     | 413 | `payload_too_large` | Тело запроса больше 100 МБ |
@@ -41,7 +43,7 @@ info:
 
 servers:
   - url: http://localhost:8000
-    description: Локальный запуск через Docker Compose
+    description: Локальный запуск FastAPI
 
 tags:
   - name: runs
@@ -401,8 +403,6 @@ paths:
                     description: Процент побед бота по серии реплеев, по картам и соперникам
                   - name: ab_compare
                     description: Разница процента побед между двумя сериями series_summary
-                  - name: arena_sync
-                    description: Забирает результаты матчей бота с ладдера AI Arena
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -428,6 +428,8 @@ paths:
                 status: ok
                 checks:
                   db: ok
+        '500':
+          $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
 
@@ -588,6 +590,8 @@ components:
         - idempotency_key_conflict
         - invalid_transition
         - run_not_found
+        - route_not_found
+        - method_not_allowed
         - internal_error
         - service_unavailable
 

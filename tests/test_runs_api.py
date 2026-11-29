@@ -1,0 +1,172 @@
+import asyncio
+import hashlib
+from contextlib import asynccontextmanager
+from pathlib import Path
+from time import monotonic
+
+import pytest
+import yaml
+from alembic import command
+from alembic.config import Config
+from fake_replays import FakeReplayParser, game, upload
+from httpx import ASGITransport, AsyncClient
+from jsonschema import Draft202012Validator, FormatChecker
+
+from sweetsoft import api
+
+CONTRACT = Path(__file__).resolve().parents[1] / "docs" / "api" / "openapi.yaml"
+
+
+@pytest.fixture(scope="module")
+def contract():
+    return yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    monkeypatch.delenv("SWEETSOFT_DATABASE_URL", raising=False)
+    monkeypatch.setenv("SWEETSOFT_DB_PATH", str(tmp_path / "api.sqlite3"))
+    command.upgrade(Config("alembic.ini"), "head")
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@asynccontextmanager
+async def api_client():
+    async with api.app.router.lifespan_context(api.app):
+        async with AsyncClient(transport=ASGITransport(app=api.app), base_url="http://test") as client:
+            yield client
+
+
+@pytest.fixture
+async def client(database, monkeypatch):
+    monkeypatch.setattr(api, "SC2ReplayParser", FakeReplayParser)
+    async with api_client() as client:
+        yield client
+
+
+def resolve(document, schema):
+    if "$ref" not in schema:
+        return schema
+    for part in schema["$ref"].removeprefix("#/").split("/"):
+        document = document[part]
+    return document
+
+
+def assert_response(contract, path, method, response, status):
+    assert response.status_code == status, response.text
+    documented = contract["paths"][path][method]["responses"][str(status)]
+    documented = resolve(contract, documented)
+    for name in documented.get("headers", {}):
+        assert name in response.headers
+    schema = documented["content"]["application/json"]["schema"]
+    data = response.json()
+    Draft202012Validator(
+        {**schema, "components": contract["components"]}, format_checker=FormatChecker()
+    ).validate(data)
+    return data
+
+
+def test_openapi_routes_operation_ids_and_status_codes(contract):
+    documented = contract["paths"]
+    implemented = api.app.openapi()["paths"]
+    assert implemented.keys() == documented.keys()
+    for path, operations in documented.items():
+        assert implemented[path].keys() == operations.keys()
+        for method, operation in operations.items():
+            route = implemented[path][method]
+            assert route["operationId"] == operation["operationId"]
+            assert route["responses"].keys() == operation["responses"].keys()
+
+
+@pytest.mark.anyio
+async def test_create_read_list_and_cancel_finished_run(client, contract):
+    replay = game("A", "Alpha", "win")
+    payload = {"tool": "series_summary", "params": {"bot_name": "X", "replays": [upload(replay)]}}
+    created = assert_response(
+        contract, "/runs", "post",
+        await client.post("/runs", json=payload, headers={"X-Correlation-ID": "create.1"}), 201
+    )
+    run_path = f"/runs/{created['id']}"
+    assert created["status"] == "queued"
+    assert created["params"]["replays"] == [
+        {"name": "game.SC2Replay", "sha256": hashlib.sha256(replay).hexdigest(), "size_bytes": len(replay)}
+    ]
+    assert [event["to"] for event in created["history"]] == ["created", "queued"]
+    assert all(event["correlation_id"] == "create.1" for event in created["history"])
+
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        finished = assert_response(contract, "/runs/{run_id}", "get", await client.get(run_path), 200)
+        if finished["status"] in {"done", "failed", "cancelled", "partial"}:
+            break
+        await asyncio.sleep(0.02)
+    else:
+        pytest.fail("Диспетчер не завершил Job")
+    assert finished["status"] == "done"
+    assert finished["result"]["data"]["wins"] == 1
+    assert finished["result"]["data"]["win_rate"] == 100.0
+    assert [event["to"] for event in finished["history"]] == ["created", "queued", "running", "done"]
+
+    page = assert_response(
+        contract, "/runs", "get", await client.get("/runs?status=done&tool=series_summary&limit=1"), 200
+    )
+    assert page["total"] == 1
+    assert [item["id"] for item in page["items"]] == [created["id"]]
+    assert page["items"][0].keys() == {"id", "tool", "status", "created_at", "updated_at", "error_code"}
+    assert (await client.get("/runs?limit=1&offset=1")).json()["items"] == []
+
+    error = assert_response(
+        contract, "/runs/{run_id}/cancel", "post", await client.post(f"{run_path}/cancel"), 409
+    )
+    assert error["error"]["code"] == "invalid_transition"
+    assert (await client.get(run_path)).json() == finished
+
+    tools = assert_response(contract, "/tools", "get", await client.get("/tools"), 200)
+    assert [tool["name"] for tool in tools["items"]] == ["ab_compare", "series_summary"]
+    assert_response(contract, "/health", "get", await client.get("/health"), 200)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "method,path,request_args,documented_path,status,code,field",
+    [
+        ("GET", "/runs", {"params": {"limit": 101}}, "/runs", 422, "invalid_params", "query.limit"),
+        ("POST", "/runs", {"json": {"tool": "missing", "params": {}}}, "/runs", 422, "unknown_tool", None),
+        ("POST", "/runs", {"json": {"tool": "series_summary", "params": {"bot_name": "X", "replays": []}}},
+         "/runs", 422, "invalid_params", "params.replays"),
+        ("POST", "/runs", {"json": {"tool": "series_summary", "params": {}, "status": "done"}},
+         "/runs", 422, "invalid_params", "status"),
+        ("GET", "/runs/invalid-id", {}, "/runs/{run_id}", 404, "run_not_found", None),
+    ],
+)
+async def test_api_errors(client, contract, method, path, request_args, documented_path, status, code, field):
+    response = await client.request(method, path, **request_args)
+    error = assert_response(contract, documented_path, method.lower(), response, status)["error"]
+    assert error["correlation_id"] == response.headers["X-Correlation-ID"]
+    assert error["code"] == code
+    if field:
+        assert field in {detail["field"] for detail in error["details"]}
+
+
+@pytest.mark.anyio
+async def test_idempotency_is_preserved_across_api_restarts(database, contract):
+    headers = {"Idempotency-Key": "create-first"}
+    params = {"baseline_run_id": "first", "candidate_run_id": "second"}
+    async with api_client() as client:
+        response = await client.post("/runs", json={"tool": "ab_compare", "params": params}, headers=headers)
+        location = response.headers["Location"]
+        original = assert_response(contract, "/runs", "post", response, 201)
+    async with api_client() as client:
+        repeated = await client.post(
+            "/runs", json={"params": dict(reversed(list(params.items()))), "tool": "ab_compare"}, headers=headers
+        )
+        assert repeated.headers["Location"] == location
+        assert repeated.headers["Idempotent-Replayed"] == "true"
+        assert assert_response(contract, "/runs", "post", repeated, 200)["id"] == original["id"]
+        conflict = await client.post("/runs", json={"tool": "missing", "params": {}}, headers=headers)
+        assert assert_response(contract, "/runs", "post", conflict, 409)["error"]["code"] == "idempotency_key_conflict"
+        assert (await client.get("/runs")).json()["total"] == 1

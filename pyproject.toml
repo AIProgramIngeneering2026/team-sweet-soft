@@ -11,12 +11,13 @@ dependencies = [
     "alembic>=1.13,<2",
     "fastapi>=0.115,<1",
     "psycopg[binary]>=3.2,<4",
+    "sc2reader>=1.8,<2",
     "SQLAlchemy>=2,<3",
     "uvicorn>=0.30,<1",
 ]
 
 [project.optional-dependencies]
-dev = ["httpx>=0.27,<1", "pytest>=8"]
+dev = ["httpx>=0.27,<1", "jsonschema>=4.22,<5", "pytest>=8", "PyYAML>=6,<7"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

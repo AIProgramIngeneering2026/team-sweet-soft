@@ -1,0 +1,90 @@
+"""Преобразование ошибок HTTP и ядра в формат OpenAPI."""
+
+import logging
+import re
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException
+
+from sweetsoft.core.errors import IdempotencyKeyConflict, InvalidTransition, UnknownTool
+from sweetsoft.core.tool import ParamError
+from sweetsoft.storage.sql import SchemaVersionMismatch
+
+log = logging.getLogger(__name__)
+CORRELATION_ID_HEADER = "X-Correlation-ID"
+CORRELATION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+
+class APIError(Exception):
+    def __init__(self, status: int, code: str, message: str, details: list[ParamError] | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.details = details
+
+    @classmethod
+    def invalid_params(cls, details: list[ParamError]) -> "APIError":
+        return cls(422, "invalid_params", "Параметры запроса не прошли проверку", details)
+
+    @classmethod
+    def run_not_found(cls) -> "APIError":
+        return cls(404, "run_not_found", "Прогон не найден")
+
+
+def validation_details(errors: list[dict]) -> APIError:
+    details = []
+    for error in errors:
+        loc = error["loc"]
+        field = ""
+        for item in loc:
+            field += f"[{item}]" if isinstance(item, int) else f".{item}"
+        details.append(ParamError(field.lstrip(".") or "body", error["msg"]))
+    return APIError.invalid_params(details)
+
+
+def install_error_handling(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def handle_api_request(request: Request, call_next):
+        correlation_id = request.headers.get(CORRELATION_ID_HEADER, "")
+        if not CORRELATION_ID.fullmatch(correlation_id):
+            correlation_id = str(uuid4())
+        request.state.correlation_id = correlation_id
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            response = await error_response(request, exc)
+        response.headers[CORRELATION_ID_HEADER] = correlation_id
+        log.info("%s %s %s", request.method, request.url.path, response.status_code,
+                 extra={"correlation_id": correlation_id})
+        return response
+
+    app.add_exception_handler(RequestValidationError, error_response)
+    app.add_exception_handler(HTTPException, error_response)
+
+
+async def error_response(request: Request, exc: Exception) -> JSONResponse:
+    headers = None
+    if isinstance(exc, RequestValidationError):
+        error = validation_details(exc.errors())
+    elif isinstance(exc, APIError):
+        error = exc
+    elif isinstance(exc, (IdempotencyKeyConflict, InvalidTransition, UnknownTool)):
+        error = APIError(422 if isinstance(exc, UnknownTool) else 409, exc.code, exc.message)
+    elif isinstance(exc, HTTPException) and exc.status_code == 404:
+        error = APIError(404, "route_not_found", "Маршрут не найден")
+    elif isinstance(exc, HTTPException) and exc.status_code == 405:
+        error = APIError(405, "method_not_allowed", "Метод для этого маршрута недоступен")
+        headers = exc.headers
+    elif isinstance(exc, (SQLAlchemyError, SchemaVersionMismatch)):
+        error = APIError(503, "service_unavailable", "БД недоступна")
+    else:
+        log.exception("Ошибка HTTP-запроса", extra={"correlation_id": request.state.correlation_id})
+        error = APIError(500, "internal_error", "Внутренняя ошибка сервиса")
+    body = {"code": error.code, "message": str(error), "correlation_id": request.state.correlation_id}
+    if error.details is not None:
+        body["details"] = [{"field": item.field, "message": item.message} for item in error.details]
+    return JSONResponse({"error": body}, status_code=error.status, headers=headers)

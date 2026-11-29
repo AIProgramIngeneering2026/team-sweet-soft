@@ -57,6 +57,26 @@ async def client(database, monkeypatch):
         yield client
 
 
+class IdleDispatcher:
+    """Диспетчер-заглушка: очередь не разбирает, Job остаются в queued."""
+
+    def __init__(self, registry, store):
+        self.registry = registry
+        self.store = store
+
+    def run_next(self):
+        return None
+
+
+@pytest.fixture
+async def paused_client(database, monkeypatch):
+    # Подменяем диспетчер до старта lifespan, чтобы worker не успел забрать Job
+    monkeypatch.setattr(api, "SC2ReplayParser", FakeReplayParser)
+    monkeypatch.setattr(api, "Dispatcher", IdleDispatcher)
+    async with api_client() as client:
+        yield client
+
+
 def error_of(response):
     """Единый формат из контракта: {"error": {"code", "message", "correlation_id"}}."""
     assert set(response.json()) == {"error"}, response.text
@@ -83,10 +103,10 @@ async def wait_finished(client, run_id):
 
 
 @pytest.mark.anyio
-async def test_h40_foreign_or_missing_run_is_indistinguishable_from_absent(client, contract):
-    # Пользователей у нас нет, поэтому «чужой» Job и несуществующий Job — один и тот же
-    # случай: 404 run_not_found, и ответ ничего не выдает о содержимом.
-    missing = "00000000-0000-0000-0000-000000000000"
+async def test_unknown_run_id_is_404_with_clean_error(client, contract):
+    # Н40 (чужой Job) к нам неприменим: пользователей в сервисе нет. Тест проверяет
+    # соседнее поведение: неизвестный и кривой id дают один и тот же ответ без следов.
+    missing = "123e4567-e89b-12d3-a456-426614174000"
     response = await client.get(f"/runs/{missing}")
     assert response.status_code == 404
     assert error_of(response)["code"] == "run_not_found"
@@ -121,15 +141,25 @@ async def test_h41_client_cannot_set_status_or_price(client, contract):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("limit", [101, 1000, 1000000])
-async def test_h43_catalog_page_is_capped(client, limit):
+async def test_h43_catalog_page_is_capped(client, contract):
     # Больше 1000 записей одним запросом не получить: максимум страницы 100
-    response = await client.get("/runs", params={"limit": limit})
-    assert response.status_code == 422
-    error = error_of(response)
-    assert error["code"] == "invalid_params"
-    assert "query.limit" in {detail["field"] for detail in error["details"]}
-    assert (await client.get("/runs", params={"limit": 100})).status_code == 200
+    for limit in (101, 1000, 1000000):
+        response = await client.get("/runs", params={"limit": limit})
+        assert response.status_code == 422
+        error = error_of(response)
+        assert error["code"] == "invalid_params"
+        assert "query.limit" in {detail["field"] for detail in error["details"]}
+
+    payload = {"tool": "ab_compare", "params": {"baseline_run_id": "a", "candidate_run_id": "b"}}
+    for _ in range(2):
+        assert (await client.post("/runs", json=payload)).status_code == 201
+
+    page = (await client.get("/runs", params={"limit": 1})).json()
+    assert page["total"] == 2
+    assert len(page["items"]) == 1
+
+    page = (await client.get("/runs", params={"limit": 100})).json()
+    assert len(page["items"]) == 2
 
 
 @pytest.mark.anyio
@@ -214,15 +244,20 @@ async def test_h47_rejected_request_does_not_take_the_key(client):
 
 
 @pytest.mark.anyio
-async def test_h48_repeat_cancel_does_not_act_twice(client):
-    # Повтор отмены не меняет Job второй раз: история та же, ответ 409
-    replay = upload(game("A", "Alpha", "win"))
-    created = (await client.post("/runs", json={
-        "tool": "series_summary", "params": {"bot_name": "X", "replays": [replay]},
-    })).json()
-    finished = await wait_finished(client, created["id"])
-    history = finished["history"]
+async def test_h48_first_cancel_wins_and_repeat_gives_409(paused_client):
+    # Worker на паузе, поэтому Job гарантированно в queued и первая отмена срабатывает
+    client = paused_client
+    payload = {"tool": "ab_compare", "params": {"baseline_run_id": "a", "candidate_run_id": "b"}}
+    created = (await client.post("/runs", json=payload)).json()
+    assert created["status"] == "queued"
 
+    first = await client.post(f"/runs/{created['id']}/cancel")
+    assert first.status_code == 200
+    cancelled = first.json()
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["history"][-1]["to"] == "cancelled"
+
+    # Повтор ничего не делает второй раз: 409 и та же история
     for _ in range(2):
         response = await client.post(f"/runs/{created['id']}/cancel")
         assert response.status_code == 409
@@ -231,8 +266,8 @@ async def test_h48_repeat_cancel_does_not_act_twice(client):
         assert_clean(response)
 
     after = (await client.get(f"/runs/{created['id']}")).json()
-    assert after["status"] == finished["status"]
-    assert after["history"] == history
+    assert after["status"] == "cancelled"
+    assert after["history"] == cancelled["history"]
 
 
 @pytest.mark.anyio

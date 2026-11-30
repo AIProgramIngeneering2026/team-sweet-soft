@@ -25,6 +25,7 @@ info:
     | 404 | `run_not_found` | Job с таким id нет |
     | 404 | `route_not_found` | Запрошенного маршрута нет |
     | 405 | `method_not_allowed` | Маршрут не поддерживает этот HTTP-метод |
+    | Исходный 4xx или 5xx | `http_error` | Стандартное HTTP-исключение без отдельного кода API. Служебные заголовки, например `WWW-Authenticate` и `Retry-After`, сохраняются |
     | 409 | `invalid_transition` | Переход запрещен жизненным циклом Job, например отмена завершенного Job |
     | 409 | `idempotency_key_conflict` | `Idempotency-Key` уже привязан к запросу с другим телом |
     | 413 | `payload_too_large` | Тело запроса больше 100 МБ |
@@ -608,6 +609,7 @@ components:
         - run_not_found
         - route_not_found
         - method_not_allowed
+        - http_error
         - internal_error
         - service_unavailable
 

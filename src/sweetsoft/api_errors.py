@@ -2,11 +2,12 @@
 
 import logging
 import re
+from http import HTTPStatus
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
 
@@ -17,6 +18,7 @@ from sweetsoft.storage.sql import SchemaVersionMismatch
 log = logging.getLogger(__name__)
 CORRELATION_ID_HEADER = "X-Correlation-ID"
 CORRELATION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+BODY_HEADERS = {"content-type", "content-length", "content-encoding", "transfer-encoding"}
 
 
 class APIError(Exception):
@@ -66,7 +68,7 @@ def install_error_handling(app: FastAPI) -> None:
     app.add_exception_handler(HTTPException, error_response)
 
 
-async def error_response(request: Request, exc: Exception) -> JSONResponse:
+async def error_response(request: Request, exc: Exception) -> Response:
     headers = None
     if isinstance(exc, RequestValidationError):
         error = validation_details(exc.errors())
@@ -74,11 +76,24 @@ async def error_response(request: Request, exc: Exception) -> JSONResponse:
         error = exc
     elif isinstance(exc, (IdempotencyKeyConflict, InvalidTransition, UnknownTool)):
         error = APIError(422 if isinstance(exc, UnknownTool) else 409, exc.code, exc.message)
-    elif isinstance(exc, HTTPException) and exc.status_code == 404:
-        error = APIError(404, "route_not_found", "Маршрут не найден")
-    elif isinstance(exc, HTTPException) and exc.status_code == 405:
-        error = APIError(405, "method_not_allowed", "Метод для этого маршрута недоступен")
-        headers = exc.headers
+    elif isinstance(exc, HTTPException):
+        status = exc.status_code
+        headers = {
+            name: value for name, value in (exc.headers or {}).items()
+            if name.lower() not in BODY_HEADERS
+        }
+        if status < 400:
+            return Response(status_code=status, headers=headers)
+        if status == 404:
+            error = APIError(404, "route_not_found", "Маршрут не найден")
+        elif status == 405:
+            error = APIError(405, "method_not_allowed", "Метод для этого маршрута недоступен")
+        else:
+            try:
+                message = HTTPStatus(status).phrase
+            except ValueError:
+                message = "Ошибка HTTP"
+            error = APIError(status, "http_error", message)
     elif isinstance(exc, (SQLAlchemyError, SchemaVersionMismatch)):
         error = APIError(503, "service_unavailable", "БД недоступна")
     else:

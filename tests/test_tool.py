@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from sweetsoft.core import SkippedItem, ToolResult
+from sweetsoft.core import SkippedItem, ToolError, ToolResult
 
 
 def test_done_result_is_valid():
@@ -43,4 +43,54 @@ def test_partial_result_with_valid_skipped():
 def test_skipped_item_with_invalid_reason():
     with pytest.raises(ValueError, match="неизвестная причина пропуска"):
         SkippedItem(item="x", reason="unknown_reason")  # type: ignore
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["corrupted_replay", "not_sc2_replay", "bot_not_in_replay", "not_1v1"],
+)
+def test_skipped_item_accepts_every_reason_from_contract(reason):
+    item = SkippedItem(item="params.replays[0]", reason=reason)
+
+    assert item.item == "params.replays[0]"
+    assert item.reason == reason
+
+
+@pytest.mark.parametrize(
+    "status,skipped,expected_error",
+    [
+        # done без пропущенного — это норма
+        ("done", [], None),
+        # partial без пропущенного не бывает
+        ("partial", [], ValueError),
+        # done не может содержать пропущенное, это уже partial
+        ("done", [SkippedItem(item="x", reason="not_1v1")], ValueError),
+        # статусов вне контракта нет
+        ("failed", [], ValueError),
+        ("", [], ValueError),
+    ],
+)
+def test_tool_result_status_and_skipped_combinations(status, skipped, expected_error):
+    if expected_error is None:
+        result = ToolResult(status=status, data={}, skipped=skipped)
+        assert result.status == status
+        assert result.skipped == skipped
+        return
+
+    with pytest.raises(expected_error):
+        ToolResult(status=status, data={}, skipped=skipped)
+
+
+def test_tool_result_skipped_must_be_skipped_items():
+    # в skipped допускаются только объекты SkippedItem, а не голые строки
+    with pytest.raises(TypeError):
+        ToolResult(status="partial", data={}, skipped=["corrupted_replay"])  # type: ignore
+
+
+def test_tool_error_keeps_code_and_message():
+    error = ToolError(code="invalid_params", message="не передан список реплеев")
+
+    # ошибка должна сохранять код и сообщение без искажений
+    assert error.code == "invalid_params"
+    assert error.message == "не передан список реплеев"
 

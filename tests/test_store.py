@@ -168,27 +168,26 @@ def test_claim_next_with_empty_store_returns_none():
     assert InMemoryJobStore().claim_next() is None
 
 
-def test_claim_next_takes_oldest_queued_job_first():
-    """claim_next должен брать самый старый Job по времени создания, а не по порядку вставки в dict."""
+@pytest.mark.parametrize("older_timezone", [timezone.utc, None], ids=["utc", "naive-utc"])
+def test_claim_next_takes_oldest_queued_job_first(older_timezone):
     store = InMemoryJobStore()
-
-    # Создаём первый Job и добавляем его в store со старым временем
-    older = Job.create("series_summary", {"bot_name": "X"}, "corr-1",
-                       job_id="job-old", at=datetime(2024, 1, 1, tzinfo=timezone.utc))
-    store.add(older)
-    store.transition("job-old", "queued")
-
-    # Создаём второй Job, добавляем его после первого, но с более свежим временем
-    newer = Job.create("series_summary", {"bot_name": "Y"}, "corr-2",
-                       job_id="job-new", at=datetime(2024, 12, 5, tzinfo=timezone.utc))
+    older = Job.create(
+        "series_summary", {}, "corr-old",
+        job_id="job-old", at=datetime(2024, 1, 1, tzinfo=older_timezone),
+    )
+    newer = Job.create(
+        "series_summary", {}, "corr-new",
+        job_id="job-new", at=datetime(2024, 12, 5, tzinfo=timezone.utc),
+    )
     store.add(newer)
-    store.transition("job-new", "queued")
+    store.transition(newer.id, "queued")
+    store.add(older)
+    store.transition(older.id, "queued")
 
-    # claim_next должен взять более старый Job первым, несмотря на порядок добавления
     first = store.claim_next()
     second = store.claim_next()
 
-    assert [first.id, second.id] == ["job-old", "job-new"]
+    assert [first.id, second.id] == [older.id, newer.id]
     assert first.state == "running"
     assert second.state == "running"
     assert store.claim_next() is None

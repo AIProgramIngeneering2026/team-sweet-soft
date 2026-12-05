@@ -85,7 +85,7 @@ python -m pip install coverage
 
 ```bash
 python -m coverage run -m pytest
-python -m coverage report --include=src/sweetsoft/core
+python -m coverage report --include="*/sweetsoft/core/*"
 ```
 
 Или одной командой через pytest-cov (если добавляем в dev-зависимости позже):

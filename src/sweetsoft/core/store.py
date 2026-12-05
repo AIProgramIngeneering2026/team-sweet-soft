@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from sweetsoft.core.errors import IdempotencyKeyConflict
@@ -90,7 +91,7 @@ class JobStore(Protocol):
 
 class InMemoryJobStore:
     def __init__(self) -> None:
-        self._jobs: dict[str, Job] = {}  # порядок вставки это порядок создания
+        self._jobs: dict[str, Job] = {}
         self._keys: dict[str, tuple[str, str]] = {}
         self._lock = threading.Lock()
 
@@ -147,11 +148,21 @@ class InMemoryJobStore:
 
     def claim_next(self) -> Job | None:
         with self._lock:
-            for job in self._jobs.values():
-                if job.state == "queued":
-                    job.transition("running", correlation_id=job.correlation_id)
-                    return job
-            return None
+            queued_jobs = (job for job in self._jobs.values() if job.state == "queued")
+            # При равном времени min сохраняет порядок вставки, как sequence в SQL.
+            job = min(queued_jobs, key=self._created_at, default=None)
+            if job is not None:
+                job.transition("running", correlation_id=job.correlation_id)
+            return job
+
+    @staticmethod
+    def _created_at(job: Job) -> datetime:
+        if not job.history:
+            return datetime.max.replace(tzinfo=timezone.utc)
+        created_at = job.history[0].at
+        if created_at.tzinfo is None:
+            return created_at.replace(tzinfo=timezone.utc)
+        return created_at
 
     def list_by_state(self, state: str) -> list[Job]:
         with self._lock:

@@ -88,4 +88,6 @@ python -m pytest --cov
 python -m coverage report --fail-under=100 src/sweetsoft/core/job.py src/sweetsoft/core/dispatcher.py
 ```
 
-Настройки coverage.py в `pyproject.toml` включают покрытие ветвей и задают порог 85% по `sweetsoft.core`. Второй отчёт отдельно проверяет порог 100% для `job.py` и `dispatcher.py`. В CI обе команды запускаются в проверке `Coverage`.
+Настройки coverage.py в `pyproject.toml` включают покрытие ветвей и задают порог 85% по `sweetsoft.core`. Второй отчёт отдельно проверяет порог 100% для `job.py` и `dispatcher.py`.
+
+Проверка GitHub Actions `core-coverage` запускает `make coverage` для каждого PR, на `main` и в очереди слияния. В CI тесты PostgreSQL используют отдельную временную БД. Чтобы падение проверки блокировало слияние в `main`, администратор репозитория должен добавить `core-coverage` в обязательные статус-проверки этой ветки.

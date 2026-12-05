@@ -54,12 +54,14 @@
 Всё одной командой из корня проекта:
 
 ```bash
+make install
 make test
 ```
 
-Без make то же самое:
+Если `make` недоступен, то же самое руками:
 
 ```bash
+python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
@@ -73,10 +75,24 @@ python -m pytest tests/test_job.py tests/test_registry.py tests/test_dispatcher.
 
 ## Покрытие
 
-Измеряем coverage.py:
+Сначала установи зависимость для измерения покрытия:
 
 ```bash
-python -m pytest --cov=sweetsoft --cov-report=term-missing
+python -m pip install coverage
+```
+
+Затем запусти:
+
+```bash
+python -m coverage run -m pytest
+python -m coverage report --include=src/sweetsoft/core
+```
+
+Или одной командой через pytest-cov (если добавляем в dev-зависимости позже):
+
+```bash
+python -m pip install pytest-cov
+python -m pytest --cov=sweetsoft.core --cov-report=term-missing
 ```
 
 Целевой порог: не меньше 85% по `src/sweetsoft/core` и 100% по критичным ветвям, то есть по переходам Job и обработке ошибок в Dispatcher.

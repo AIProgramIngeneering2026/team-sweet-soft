@@ -78,3 +78,14 @@ python -m pytest
 ```
 
 Ядро лежит в `src/sweetsoft/core`, тесты в `tests`. Интеграционные тесты применяют миграции к временной базе SQLite. Чтобы включить проверки PostgreSQL, перед запуском тестов задайте `SWEETSOFT_TEST_POSTGRES_URL` с URL тестовой базы. Пользователю этой базы понадобится право создавать схемы. Тесты создают отдельную временную схему и удаляют её после проверки.
+
+## Покрытие кода
+
+После установки dev-зависимостей запустите `make coverage`. На Windows без `make` выполните те же две команды из корня проекта.
+
+```bash
+python -m pytest --cov
+python -m coverage report --fail-under=100 src/sweetsoft/core/job.py src/sweetsoft/core/dispatcher.py
+```
+
+Настройки coverage.py в `pyproject.toml` включают покрытие ветвей и задают порог 85% по `sweetsoft.core`. Второй отчёт отдельно проверяет порог 100% для `job.py` и `dispatcher.py`. В CI обе команды запускаются в проверке `Coverage`.

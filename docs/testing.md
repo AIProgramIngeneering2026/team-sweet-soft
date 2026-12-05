@@ -75,27 +75,9 @@ python -m pytest tests/test_job.py tests/test_registry.py tests/test_dispatcher.
 
 ## Покрытие
 
-Сначала установи зависимость для измерения покрытия:
+После установки dev-зависимостей запускаем `make coverage`. Эквивалентные команды для Windows описаны в [README](../README.md#покрытие-кода).
 
-```bash
-python -m pip install coverage
-```
-
-Затем запусти:
-
-```bash
-python -m coverage run -m pytest
-python -m coverage report --include=src/sweetsoft/core
-```
-
-Или одной командой через pytest-cov (если добавляем в dev-зависимости позже):
-
-```bash
-python -m pip install pytest-cov
-python -m pytest --cov=sweetsoft.core --cov-report=term-missing
-```
-
-Целевой порог: не меньше 85% по `src/sweetsoft/core` и 100% по критичным ветвям, то есть по переходам Job и обработке ошибок в Dispatcher.
+Измеряем покрытие строк и ветвей. Порог для `sweetsoft.core` составляет 85%, для `job.py` и `dispatcher.py` действует отдельная проверка на 100%. Оба порога проверяет CI.
 Процент сам по себе не цель. Важнее, что покрыты ветви, из-за которых Job может застрять в `running` или потерять результат.
 
 ## Что не покрываем

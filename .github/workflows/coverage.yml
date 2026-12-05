@@ -1,6 +1,10 @@
 name: Coverage
 
-on: pull_request
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
 
 permissions:
   contents: read
@@ -8,10 +12,29 @@ permissions:
 jobs:
   core-coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sweetsoft
+          POSTGRES_PASSWORD: sweetsoft
+          POSTGRES_DB: sweetsoft_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U sweetsoft -d sweetsoft_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.10"
-      - run: make install
-      - run: make coverage
+      - name: Install dependencies
+        run: make install
+      - name: Run tests and enforce coverage thresholds
+        env:
+          SWEETSOFT_TEST_POSTGRES_URL: postgresql://sweetsoft:sweetsoft@127.0.0.1:${{ job.services.postgres.ports[5432] }}/sweetsoft_test
+        run: make coverage

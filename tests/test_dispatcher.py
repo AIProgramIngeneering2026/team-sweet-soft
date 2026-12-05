@@ -150,22 +150,36 @@ def test_empty_queue_returns_none():
     assert dispatcher.run_next() is None
 
 
-def test_result_after_cancel_is_discarded():
-    store_ref = {}
-
-    def cancelled_while_running(context):
-        store_ref["store"].transition(context.job_id, "cancelled")
+@pytest.mark.parametrize("outcome", ["done", "partial", "tool_error", "exception"])
+def test_dispatcher_discards_outcome_when_job_is_cancelled(outcome):
+    def cancelled_while_running(context: RunContext) -> ToolResult:
+        store.transition(context.job_id, "cancelled")
         assert context.is_cancelled()
+        if outcome == "partial":
+            return ToolResult(
+                status="partial",
+                data={"total": 9},
+                skipped=[SkippedItem(item="replays[0]", reason="corrupted_replay")],
+            )
+        if outcome == "tool_error":
+            raise ToolError("external_unavailable", "AI Arena не отвечает")
+        if outcome == "exception":
+            raise RuntimeError("Tool упал после отмены")
         return ToolResult(status="done", data={"total": 10})
 
-    _, store, dispatcher = setup(cancelled_while_running)
-    store_ref["store"] = store
+    tool, store, dispatcher = setup(cancelled_while_running)
     queued_job(store, "job-1", "series_summary")
 
     job = dispatcher.run_next()
 
+    assert tool.runs == 1
     assert job.state == "cancelled"
     assert job.result is None
+    assert job.error_code is None
+    assert job.error_message is None
+    assert [transition.to_state for transition in job.history] == [
+        "created", "queued", "running", "cancelled",
+    ]
 
 
 def test_villain_1_two_tools_in_one_job_are_rejected():

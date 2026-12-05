@@ -152,9 +152,11 @@ def test_empty_queue_returns_none():
 
 @pytest.mark.parametrize("outcome", ["done", "partial", "tool_error", "exception"])
 def test_dispatcher_discards_outcome_when_job_is_cancelled(outcome):
+    cancellation_observations = []
+
     def cancelled_while_running(context: RunContext) -> ToolResult:
         store.transition(context.job_id, "cancelled")
-        assert context.is_cancelled()
+        cancellation_observations.append(context.is_cancelled())
         if outcome == "partial":
             return ToolResult(
                 status="partial",
@@ -172,6 +174,7 @@ def test_dispatcher_discards_outcome_when_job_is_cancelled(outcome):
 
     job = dispatcher.run_next()
 
+    assert cancellation_observations == [True]
     assert tool.runs == 1
     assert job.state == "cancelled"
     assert job.result is None

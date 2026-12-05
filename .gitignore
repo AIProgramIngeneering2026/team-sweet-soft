@@ -4,6 +4,7 @@ __pycache__/
 venv/
 *.egg-info/
 .pytest_cache/
+.coverage
 .env
 /sweetsoft.sqlite3
 /sweetsoft.sqlite3-*

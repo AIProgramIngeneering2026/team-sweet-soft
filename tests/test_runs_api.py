@@ -23,9 +23,15 @@ def contract():
 
 
 @pytest.fixture
-def database(tmp_path, monkeypatch):
+def database_path(tmp_path, monkeypatch):
     monkeypatch.delenv("SWEETSOFT_DATABASE_URL", raising=False)
-    monkeypatch.setenv("SWEETSOFT_DB_PATH", str(tmp_path / "api.sqlite3"))
+    path = tmp_path / "api.sqlite3"
+    monkeypatch.setenv("SWEETSOFT_DB_PATH", str(path))
+    return path
+
+
+@pytest.fixture
+def database(database_path):
     command.upgrade(Config("alembic.ini"), "head")
 
 
@@ -112,6 +118,30 @@ async def test_published_openapi_describes_run_and_validation_error(client, cont
     assert set(field_error["required"]) == {"field", "message"}
 
 
+async def wait_for_finished(client, contract, run_path):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        run = assert_response(contract, "/runs/{run_id}", "get", await client.get(run_path), 200)
+        if run["status"] in {"done", "failed", "cancelled", "partial"}:
+            return run
+        await asyncio.sleep(0.02)
+    pytest.fail("Диспетчер не завершил Job")
+
+
+@pytest.mark.anyio
+async def test_health_after_migrating_empty_sqlite_returns_ready(database_path, contract):
+    assert not database_path.exists()
+    async with api_client() as client:
+        unavailable = assert_response(contract, "/health", "get", await client.get("/health"), 503)
+        assert unavailable["error"]["code"] == "service_unavailable"
+        assert not database_path.exists()
+
+        command.upgrade(Config("alembic.ini"), "head")
+        ready = assert_response(contract, "/health", "get", await client.get("/health"), 200)
+
+    assert ready == {"status": "ok", "checks": {"db": "ok"}}
+
+
 @pytest.mark.anyio
 async def test_create_read_list_and_cancel_finished_run(client, contract):
     replay = game("A", "Alpha", "win")
@@ -131,14 +161,7 @@ async def test_create_read_list_and_cancel_finished_run(client, contract):
     assert [event["to"] for event in created["history"]] == ["created", "queued"]
     assert all(event["correlation_id"] == "create.1" for event in created["history"])
 
-    deadline = monotonic() + 5
-    while monotonic() < deadline:
-        finished = assert_response(contract, "/runs/{run_id}", "get", await client.get(run_path), 200)
-        if finished["status"] in {"done", "failed", "cancelled", "partial"}:
-            break
-        await asyncio.sleep(0.02)
-    else:
-        pytest.fail("Диспетчер не завершил Job")
+    finished = await wait_for_finished(client, contract, run_path)
     assert finished["status"] == "done"
     assert finished["result"]["data"]["wins"] == 1
     assert finished["result"]["data"]["win_rate"] == 100.0
@@ -184,6 +207,7 @@ async def test_api_errors(client, contract, method, path, request_args, document
     assert error["code"] == code
     if field:
         assert field in {detail["field"] for detail in error["details"]}
+    assert (await client.get("/runs")).json()["total"] == 0
 
 
 @pytest.mark.anyio
@@ -215,20 +239,28 @@ async def test_create_run_without_key_validates_tool_before_accessing_database(t
 
 
 @pytest.mark.anyio
-async def test_idempotency_is_preserved_across_api_restarts(database, contract):
+async def test_create_with_key_after_api_restart_replays_saved_result(database, contract, monkeypatch):
     headers = {"Idempotency-Key": "create-first"}
-    params = {"baseline_run_id": "first", "candidate_run_id": "second"}
+    params = {"bot_name": "X", "replays": [upload(game("A", "Alpha", "win"))]}
+    parser = FakeReplayParser()
+    monkeypatch.setattr(api, "SC2ReplayParser", lambda: parser)
+
     async with api_client() as client:
-        response = await client.post("/runs", json={"tool": "ab_compare", "params": params}, headers=headers)
+        response = await client.post("/runs", json={"tool": "series_summary", "params": params}, headers=headers)
+        assert_response(contract, "/runs", "post", response, 201)
         location = response.headers["Location"]
-        original = assert_response(contract, "/runs", "post", response, 201)
+        finished = await wait_for_finished(client, contract, location)
+        assert finished["status"] == "done"
+        assert finished["result"]["data"]["wins"] == 1
+
     async with api_client() as client:
         repeated = await client.post(
-            "/runs", json={"params": dict(reversed(list(params.items()))), "tool": "ab_compare"}, headers=headers
+            "/runs", json={"params": dict(reversed(list(params.items()))), "tool": "series_summary"}, headers=headers
         )
         assert repeated.headers["Location"] == location
         assert repeated.headers["Idempotent-Replayed"] == "true"
-        assert assert_response(contract, "/runs", "post", repeated, 200)["id"] == original["id"]
+        assert assert_response(contract, "/runs", "post", repeated, 200) == finished
         conflict = await client.post("/runs", json={"tool": "missing", "params": {}}, headers=headers)
         assert assert_response(contract, "/runs", "post", conflict, 409)["error"]["code"] == "idempotency_key_conflict"
         assert (await client.get("/runs")).json()["total"] == 1
+    assert parser.calls == 1

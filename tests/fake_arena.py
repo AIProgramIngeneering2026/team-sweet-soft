@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 @contextmanager
-def serve_arena(matches):
+def serve_arena(matches, *, status=200, content_types=("application/json",)):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -20,8 +20,9 @@ def serve_arena(matches):
             body = json.dumps({
                 "count": len(matches), "next": None, "previous": None, "results": matches,
             }).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_response(status)
+            for content_type in content_types:
+                self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

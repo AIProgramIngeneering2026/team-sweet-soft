@@ -27,6 +27,7 @@ class ArenaAdapter:
     def fetch_matches(self, bot_id: int, is_cancelled: Callable[[], bool]) -> list[dict[str, Any]]:
         url = self._matches_url.copy_merge_params({"bot": bot_id, "ordering": "id"})
         visited: set[httpx.URL] = set()
+        seen_match_ids: set[int] = set()
         matches: list[dict[str, Any]] = []
         with httpx.Client(headers=self._headers, timeout=self._timeout) as client:
             while not is_cancelled():
@@ -39,6 +40,9 @@ class ArenaAdapter:
                     match_id = match.get("id") if isinstance(match, dict) else None
                     if type(match_id) is not int or not 0 < match_id < 2**63 or "result" not in match:
                         raise ToolError("external_bad_response", "AI Arena вернула матч без допустимого id или результата")
+                    if match_id in seen_match_ids:
+                        raise ToolError("external_bad_response", "AI Arena повторила id матча")
+                    seen_match_ids.add(match_id)
                     matches.append(match)
                 if page["next"] is None:
                     break
@@ -63,6 +67,15 @@ class ArenaAdapter:
             status = exc.response.status_code
             code = "external_unavailable" if status == 429 or status >= 500 else "external_bad_response"
             raise ToolError(code, f"AI Arena ответила HTTP {status}") from None
+
+        if response.status_code != 200:
+            raise ToolError("external_bad_response", f"AI Arena ответила HTTP {response.status_code}")
+        content_types = response.headers.get_list("Content-Type")
+        if len(content_types) != 1:
+            raise ToolError("external_bad_response", "Ожидался ровно один заголовок Content-Type от AI Arena")
+        media_type = content_types[0].partition(";")[0].strip().lower()
+        if media_type != "application/json":
+            raise ToolError("external_bad_response", "Ожидался Content-Type application/json от AI Arena")
 
         try:
             page = response.json()

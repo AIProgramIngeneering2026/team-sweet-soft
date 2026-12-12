@@ -2,14 +2,17 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from time import monotonic
+from unittest.mock import Mock
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from fake_arena import serve_arena
+from fake_arena import ArenaResponse, serve_arena
 from httpx import ASGITransport, AsyncClient
 
+from sweetsoft.adapters import arena
 from sweetsoft.api import app
 
 
@@ -43,6 +46,7 @@ def arena_db(tmp_path, monkeypatch):
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("SWEETSOFT_ARENA_TOKEN", "fake-token")
     monkeypatch.setenv("SWEETSOFT_ARENA_TIMEOUT", "2")
+    monkeypatch.setenv("SWEETSOFT_ARENA_DEADLINE", "4")
     command.upgrade(Config("alembic.ini"), "head")
     return db_path
 
@@ -114,6 +118,7 @@ async def check_bad_response(arena_db, monkeypatch, matches, **response_options)
 @pytest.mark.anyio
 @pytest.mark.parametrize("response_options", [
     {"status": 206},
+    {"status": 403},
     {"content_types": ("text/html",)},
     {"content_types": ()},
     pytest.param(
@@ -129,3 +134,100 @@ async def test_arena_sync_rejects_bad_http_contract(arena_db, monkeypatch, match
 async def test_arena_sync_rejects_duplicate_match_id(arena_db, monkeypatch, matches):
     matches[-1] = {"id": 101, "result": {"match": 101, "winner": 5678}}
     await check_bad_response(arena_db, monkeypatch, matches)
+
+
+async def run_with_fake(monkeypatch, matches, responses):
+    with serve_arena(matches, responses=responses) as (base_url, requests):
+        monkeypatch.setenv("SWEETSOFT_ARENA_BASE_URL", base_url)
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                started = monotonic()
+                job = await run_arena_sync(client)
+                elapsed = monotonic() - started
+    return job, requests, elapsed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", [
+    pytest.param(ArenaResponse(status=500), id="http-500"),
+    pytest.param(ArenaResponse(delay=0.5), id="attempt-timeout"),
+    pytest.param(ArenaResponse(status=429, retry_after="1"), id="http-429"),
+])
+async def test_arena_sync_retries_and_succeeds(arena_db, monkeypatch, matches, failure):
+    if failure.delay:
+        monkeypatch.setenv("SWEETSOFT_ARENA_TIMEOUT", "0.05")
+    job, requests, elapsed = await run_with_fake(monkeypatch, matches, [failure, ArenaResponse()])
+
+    assert job["status"] == "done", job
+    assert job["result"]["data"] == {"fetched": 5, "new_matches": 5}
+    assert len(requests) == 2
+    assert requests[0] == requests[1]
+    if failure.retry_after:
+        assert elapsed >= 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("retry_after", "delay"), [
+    pytest.param("Wed, 21 Oct 2015 07:28:01 GMT", 1, id="http-date"),
+    pytest.param("invalid", 0, id="invalid-header"),
+])
+async def test_arena_sync_retry_after_http_date_or_invalid_header(
+    arena_db, monkeypatch, matches, retry_after, delay
+):
+    wall_clock = Mock(wraps=datetime)
+    wall_clock.now.return_value = datetime(2015, 10, 21, 7, 28, tzinfo=timezone.utc)
+    monkeypatch.setattr(arena, "datetime", wall_clock)
+    if delay == 0:
+        monkeypatch.setenv("SWEETSOFT_ARENA_DEADLINE", "1")
+
+    responses = [ArenaResponse(status=429, retry_after=retry_after), ArenaResponse()]
+    job, requests, elapsed = await run_with_fake(monkeypatch, matches, responses)
+
+    assert job["status"] == "done", job
+    assert job["result"]["data"] == {"fetched": 5, "new_matches": 5}
+    assert len(requests) == 2
+    assert requests[0] == requests[1]
+    if delay:
+        assert elapsed >= delay
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("response", "expected_attempts"), [
+    pytest.param(ArenaResponse(status=500), 3, id="http-500"),
+    pytest.param(ArenaResponse(status=429, retry_after="0"), 3, id="http-429"),
+    pytest.param(ArenaResponse(status=429, retry_after="11"), 1, id="retry-after-too-long"),
+    pytest.param(ArenaResponse(delay=0.5), 3, id="attempt-timeout"),
+])
+async def test_arena_sync_stops_after_retry_budget(
+    arena_db, monkeypatch, matches, response, expected_attempts
+):
+    if response.delay:
+        monkeypatch.setenv("SWEETSOFT_ARENA_TIMEOUT", "0.05")
+    job, requests, _ = await run_with_fake(monkeypatch, matches, [response])
+
+    assert len(requests) == expected_attempts
+    assert job["status"] == "failed", job
+    assert job["error_code"] == "external_unavailable"
+    assert job["result"] is None
+    with closing(sqlite3.connect(arena_db)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM arena_matches").fetchone() == (0,)
+
+
+@pytest.mark.anyio
+async def test_arena_sync_deadline_covers_pagination_and_retry_delay(arena_db, monkeypatch, matches):
+    monkeypatch.setenv("SWEETSOFT_ARENA_TIMEOUT", "4")
+    monkeypatch.setenv("SWEETSOFT_ARENA_DEADLINE", "1")
+    responses = [
+        ArenaResponse(next_page="?page=2"),
+        ArenaResponse(status=429, retry_after="3"),
+    ]
+    job, requests, elapsed = await run_with_fake(monkeypatch, matches, responses)
+
+    assert elapsed < 2, f"Дедлайн 1 с, Job завершился за {elapsed:.2f} с"
+    assert job["status"] == "failed", job
+    assert job["error_code"] == "external_unavailable"
+    assert "общий срок" in job["error_message"]
+    assert job["result"] is None
+    assert [query for _, query, _ in requests] == [{"bot": ["1234"], "ordering": ["id"]}, {"page": ["2"]}]
+    with closing(sqlite3.connect(arena_db)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM arena_matches").fetchone() == (0,)

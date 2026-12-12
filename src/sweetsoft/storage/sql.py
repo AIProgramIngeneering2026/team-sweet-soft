@@ -7,6 +7,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
+from typing import Any
 
 from alembic.migration import MigrationContext
 from sqlalchemy import text
@@ -45,7 +46,7 @@ class SQLJobStore:
         self._engine.dispose()
 
     def check_health(self) -> None:
-        """Проверить ревизии Alembic и доступ к таблицам прогонов."""
+        """Проверить ревизии Alembic и доступ к таблицам прогонов и матчей."""
         with self._transaction() as connection:
             expected = migration_heads()
             current = MigrationContext.configure(connection).get_current_heads()
@@ -53,6 +54,24 @@ class SQLJobStore:
                 raise SchemaVersionMismatch("База не на актуальной ревизии Alembic")
             connection.execute(text("SELECT 1 FROM jobs LIMIT 1")).first()
             connection.execute(text("SELECT 1 FROM job_transitions LIMIT 1")).first()
+            connection.execute(text("SELECT 1 FROM arena_matches LIMIT 1")).first()
+
+    def save_arena_matches(self, matches: Sequence[dict[str, Any]]) -> int:
+        # Одновременные синхронизации захватывают уникальные ключи в одном порядке.
+        rows = [
+            {"arena_match_id": match["id"], "payload": json.dumps(match)}
+            for match in sorted(matches, key=lambda match: match["id"])
+        ]
+        if not rows:
+            return 0
+        with self._transaction(write=True) as connection:
+            inserted = connection.execute(
+                text("""INSERT INTO arena_matches (arena_match_id, payload)
+                     VALUES (:arena_match_id, :payload)
+                     ON CONFLICT (arena_match_id) DO NOTHING"""),
+                rows,
+            )
+            return inserted.rowcount
 
     def add(self, job: StoredJob) -> None:
         with self._transaction(write=True) as connection:

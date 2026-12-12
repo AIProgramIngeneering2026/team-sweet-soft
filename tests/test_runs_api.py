@@ -182,7 +182,7 @@ async def test_create_read_list_and_cancel_finished_run(client, contract):
     assert (await client.get(run_path)).json() == finished
 
     tools = assert_response(contract, "/tools", "get", await client.get("/tools"), 200)
-    assert [tool["name"] for tool in tools["items"]] == ["ab_compare", "series_summary"]
+    assert [tool["name"] for tool in tools["items"]] == ["ab_compare", "arena_sync", "series_summary"]
     assert_response(contract, "/health", "get", await client.get("/health"), 200)
 
 
@@ -193,6 +193,10 @@ async def test_create_read_list_and_cancel_finished_run(client, contract):
         ("GET", "/runs", {"params": {"limit": 101}}, "/runs", 422, "invalid_params", "query.limit"),
         ("GET", "/runs", {"params": {"tool": "\x00"}}, "/runs", 422, "invalid_params", "query.tool"),
         ("POST", "/runs", {"json": {"tool": "missing", "params": {}}}, "/runs", 422, "unknown_tool", None),
+        ("POST", "/runs", {"json": {"tool": "arena_sync", "params": {}}},
+         "/runs", 422, "invalid_params", "params.bot_id"),
+        ("POST", "/runs", {"json": {"tool": "arena_sync", "params": {"bot_id": True}}},
+         "/runs", 422, "invalid_params", "params.bot_id"),
         ("POST", "/runs", {"json": {"tool": "series_summary", "params": {"bot_name": "X", "replays": []}}},
          "/runs", 422, "invalid_params", "params.replays"),
         ("POST", "/runs", {"json": {"tool": "series_summary", "params": {}, "status": "done"}},

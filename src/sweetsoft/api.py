@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
+from sweetsoft.adapters.arena import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, ArenaAdapter
 from sweetsoft.api_errors import APIError, CORRELATION_ID_HEADER, install_error_handling, validation_details
 from sweetsoft.api_models import Error, Health, Run, RunList, ToolList
 from sweetsoft.core.dispatcher import Dispatcher, recover_after_restart
@@ -31,6 +33,7 @@ from sweetsoft.core.tool import ParamError
 from sweetsoft.storage import create_job_store
 from sweetsoft.storage.sql import SQLJobStore, SchemaVersionMismatch
 from sweetsoft.tools.ab_compare import AbCompare
+from sweetsoft.tools.arena_sync import ArenaSync
 from sweetsoft.tools.sc2_replay_parser import SC2ReplayParser
 from sweetsoft.tools.series_summary import SeriesSummary
 
@@ -50,7 +53,12 @@ class CreateRunRequest(BaseModel):
 
 
 def create_registry(store: SQLJobStore) -> Registry:
-    return Registry([SeriesSummary(SC2ReplayParser()), AbCompare(store)])
+    arena = ArenaAdapter(
+        base_url=os.environ.get("SWEETSOFT_ARENA_BASE_URL", DEFAULT_BASE_URL),
+        token=os.environ.get("SWEETSOFT_ARENA_TOKEN"),
+        timeout=float(os.environ.get("SWEETSOFT_ARENA_TIMEOUT", str(DEFAULT_TIMEOUT))),
+    )
+    return Registry([SeriesSummary(SC2ReplayParser()), AbCompare(store), ArenaSync(arena, store)])
 
 
 async def run_worker(store: SQLJobStore, registry: Registry, wake: asyncio.Event, stop: asyncio.Event) -> None:

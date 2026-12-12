@@ -2,7 +2,9 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from time import monotonic
+from unittest.mock import Mock
 
 import pytest
 from alembic import command
@@ -10,6 +12,7 @@ from alembic.config import Config
 from fake_arena import ArenaResponse, serve_arena
 from httpx import ASGITransport, AsyncClient
 
+from sweetsoft.adapters import arena
 from sweetsoft.api import app
 
 
@@ -164,6 +167,31 @@ async def test_arena_sync_retries_and_succeeds(arena_db, monkeypatch, matches, f
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("retry_after", "delay"), [
+    pytest.param("Wed, 21 Oct 2015 07:28:01 GMT", 1, id="http-date"),
+    pytest.param("invalid", 0, id="invalid-header"),
+])
+async def test_arena_sync_retry_after_http_date_or_invalid_header(
+    arena_db, monkeypatch, matches, retry_after, delay
+):
+    wall_clock = Mock(wraps=datetime)
+    wall_clock.now.return_value = datetime(2015, 10, 21, 7, 28, tzinfo=timezone.utc)
+    monkeypatch.setattr(arena, "datetime", wall_clock)
+    if delay == 0:
+        monkeypatch.setenv("SWEETSOFT_ARENA_DEADLINE", "1")
+
+    responses = [ArenaResponse(status=429, retry_after=retry_after), ArenaResponse()]
+    job, requests, elapsed = await run_with_fake(monkeypatch, matches, responses)
+
+    assert job["status"] == "done", job
+    assert job["result"]["data"] == {"fetched": 5, "new_matches": 5}
+    assert len(requests) == 2
+    assert requests[0] == requests[1]
+    if delay:
+        assert elapsed >= delay
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(("response", "expected_attempts"), [
     pytest.param(ArenaResponse(status=500), 3, id="http-500"),
     pytest.param(ArenaResponse(status=429, retry_after="0"), 3, id="http-429"),
@@ -187,13 +215,15 @@ async def test_arena_sync_stops_after_retry_budget(
 
 @pytest.mark.anyio
 async def test_arena_sync_deadline_covers_pagination_and_retry_delay(arena_db, monkeypatch, matches):
+    monkeypatch.setenv("SWEETSOFT_ARENA_TIMEOUT", "4")
     monkeypatch.setenv("SWEETSOFT_ARENA_DEADLINE", "1")
     responses = [
         ArenaResponse(next_page="?page=2"),
-        ArenaResponse(status=429, retry_after="2"),
+        ArenaResponse(status=429, retry_after="3"),
     ]
-    job, requests, _ = await run_with_fake(monkeypatch, matches, responses)
+    job, requests, elapsed = await run_with_fake(monkeypatch, matches, responses)
 
+    assert elapsed < 2, f"Дедлайн 1 с, Job завершился за {elapsed:.2f} с"
     assert job["status"] == "failed", job
     assert job["error_code"] == "external_unavailable"
     assert "общий срок" in job["error_message"]

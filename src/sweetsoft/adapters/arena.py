@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -11,31 +15,63 @@ from sweetsoft.core.tool import ToolError
 
 DEFAULT_BASE_URL = "https://aiarena.net"
 DEFAULT_TIMEOUT = 10.0
+DEFAULT_DEADLINE = 30.0
+MAX_ATTEMPTS = 3
 MATCHES_PATH = "/api/matches/"
 
 
 class ArenaAdapter:
     def __init__(
-        self, base_url: str = DEFAULT_BASE_URL, token: str | None = None, timeout: float = DEFAULT_TIMEOUT
+        self,
+        base_url: str = DEFAULT_BASE_URL,
+        token: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        deadline: float = DEFAULT_DEADLINE,
     ) -> None:
+        for value in (timeout, deadline):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("Таймаут и дедлайн AI Arena должны быть положительными конечными числами")
         self._matches_url = httpx.URL(base_url.rstrip("/") + MATCHES_PATH)
         self._headers = {"Accept": "application/json"}
         if token:
             self._headers["Authorization"] = f"Token {token}"
         self._timeout = timeout
+        self._deadline = deadline
 
     def fetch_matches(self, bot_id: int, is_cancelled: Callable[[], bool]) -> list[dict[str, Any]]:
+        # Dispatcher запускает синхронный Tool в рабочем потоке.
+        return asyncio.run(self._fetch_with_deadline(bot_id, is_cancelled))
+
+    async def _fetch_with_deadline(
+        self, bot_id: int, is_cancelled: Callable[[], bool]
+    ) -> list[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._deadline
+        try:
+            matches = await asyncio.wait_for(self._fetch_matches(bot_id, is_cancelled, deadline), self._deadline)
+            if loop.time() < deadline:
+                return matches
+        except asyncio.TimeoutError:
+            pass
+        raise ToolError("external_unavailable", "Истёк общий срок ожидания AI Arena")
+
+    async def _fetch_matches(
+        self, bot_id: int, is_cancelled: Callable[[], bool], deadline: float
+    ) -> list[dict[str, Any]]:
         url = self._matches_url.copy_merge_params({"bot": bot_id, "ordering": "id"})
         visited: set[httpx.URL] = set()
         seen_match_ids: set[int] = set()
         matches: list[dict[str, Any]] = []
-        with httpx.Client(headers=self._headers, timeout=self._timeout) as client:
-            while not is_cancelled():
+        async with httpx.AsyncClient(headers=self._headers, timeout=self._timeout) as client:
+            while True:
                 if url in visited:
                     raise ToolError("external_bad_response", "AI Arena повторила ссылку на страницу")
                 visited.add(url)
 
-                page = self._get_page(client, url)
+                response = await self._request_page(client, url, is_cancelled, deadline)
+                if response is None:
+                    break
+                page = self._parse_page(response)
                 for match in page["results"]:
                     match_id = match.get("id") if isinstance(match, dict) else None
                     if type(match_id) is not int or not 0 < match_id < 2**63 or "result" not in match:
@@ -56,18 +92,55 @@ class ArenaAdapter:
                 url = next_url
         return matches
 
-    @staticmethod
-    def _get_page(client: httpx.Client, url: httpx.URL) -> dict[str, Any]:
-        try:
-            response = client.get(url)
-            response.raise_for_status()
-        except httpx.RequestError:
-            raise ToolError("external_unavailable", "AI Arena недоступна") from None
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            code = "external_unavailable" if status == 429 or status >= 500 else "external_bad_response"
-            raise ToolError(code, f"AI Arena ответила HTTP {status}") from None
+    async def _request_page(
+        self, client: httpx.AsyncClient, url: httpx.URL, is_cancelled: Callable[[], bool], deadline: float
+    ) -> httpx.Response | None:
+        loop = asyncio.get_running_loop()
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            if is_cancelled():
+                return None
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            delay = 0.0
+            try:
+                response = await asyncio.wait_for(client.get(url), min(self._timeout, remaining))
+            except (asyncio.TimeoutError, httpx.TimeoutException):
+                if remaining <= self._timeout:
+                    raise asyncio.TimeoutError from None
+                message = "Истёк таймаут запроса к AI Arena"
+            except httpx.RequestError:
+                raise ToolError("external_unavailable", "AI Arena недоступна") from None
+            else:
+                status = response.status_code
+                if status != 429 and not 500 <= status < 600:
+                    return response
+                message = f"AI Arena ответила HTTP {status}"
+                if status == 429:
+                    delay = self._retry_after(response.headers.get("Retry-After"))
 
+            if attempt == MAX_ATTEMPTS or delay > min(self._timeout, DEFAULT_TIMEOUT):
+                raise ToolError("external_unavailable", message)
+            if delay:
+                await asyncio.sleep(delay)
+
+    @staticmethod
+    def _retry_after(value: str | None) -> float:
+        if not value:
+            return 0.0
+        value = value.strip()
+        try:
+            if value.isascii() and value.isdecimal():
+                return float(value)
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, OverflowError):
+            return 0.0
+
+    @staticmethod
+    def _parse_page(response: httpx.Response) -> dict[str, Any]:
         if response.status_code != 200:
             raise ToolError("external_bad_response", f"AI Arena ответила HTTP {response.status_code}")
         content_types = response.headers.get_list("Content-Type")

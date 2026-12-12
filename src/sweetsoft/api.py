@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from sweetsoft.adapters.arena import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, ArenaAdapter
+from sweetsoft.adapters.arena import DEFAULT_BASE_URL, DEFAULT_DEADLINE, DEFAULT_TIMEOUT, ArenaAdapter
 from sweetsoft.api_errors import APIError, CORRELATION_ID_HEADER, install_error_handling, validation_details
 from sweetsoft.api_models import Error, Health, Run, RunList, ToolList
 from sweetsoft.core.dispatcher import Dispatcher, recover_after_restart
@@ -57,6 +57,7 @@ def create_registry(store: SQLJobStore) -> Registry:
         base_url=os.environ.get("SWEETSOFT_ARENA_BASE_URL", DEFAULT_BASE_URL),
         token=os.environ.get("SWEETSOFT_ARENA_TOKEN"),
         timeout=float(os.environ.get("SWEETSOFT_ARENA_TIMEOUT", str(DEFAULT_TIMEOUT))),
+        deadline=float(os.environ.get("SWEETSOFT_ARENA_DEADLINE", str(DEFAULT_DEADLINE))),
     )
     return Registry([SeriesSummary(SC2ReplayParser()), AbCompare(store), ArenaSync(arena, store)])
 

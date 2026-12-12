@@ -57,29 +57,40 @@ def matches():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("content_type", ["application/json", "Application/JSON; charset=utf-8"])
-async def test_arena_sync_saves_five_matches_without_duplicates(arena_db, monkeypatch, matches, content_type):
+@pytest.mark.parametrize(
+    ("completed_count", "has_pending_match"),
+    [(5, False), (1, True)],
+    ids=["five-completed", "one-completed-one-pending"],
+)
+async def test_arena_sync_counts_all_matches_and_stores_only_new_results(
+    arena_db, monkeypatch, matches, content_type, completed_count, has_pending_match
+):
     db_path = arena_db
+    completed = matches[:completed_count]
+    matches = completed.copy()
+    if has_pending_match:
+        matches.append({"id": 200, "result": None})
     with serve_arena(matches, content_type=content_type) as (base_url, requests):
         monkeypatch.setenv("SWEETSOFT_ARENA_BASE_URL", base_url)
         async with app.router.lifespan_context(app):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 first = await run_arena_sync(client)
                 assert first["status"] == "done", first
-                assert first["result"]["data"] == {"fetched": 5, "new_matches": 5}
+                assert first["result"]["data"] == {"fetched": len(matches), "new_matches": completed_count}
 
                 with closing(sqlite3.connect(db_path)) as connection:
                     stored = connection.execute(
                         "SELECT arena_match_id, payload FROM arena_matches ORDER BY arena_match_id"
                     ).fetchall()
                 assert [(match_id, json.loads(payload)) for match_id, payload in stored] == [
-                    (match["id"], match) for match in matches
+                    (match["id"], match) for match in completed
                 ]
 
                 second = await run_arena_sync(client)
                 assert second["status"] == "done", second
-                assert second["result"]["data"] == {"fetched": 5, "new_matches": 0}
+                assert second["result"]["data"] == {"fetched": len(matches), "new_matches": 0}
                 with closing(sqlite3.connect(db_path)) as connection:
-                    assert connection.execute("SELECT COUNT(*) FROM arena_matches").fetchone() == (5,)
+                    assert connection.execute("SELECT COUNT(*) FROM arena_matches").fetchone() == (completed_count,)
 
     assert requests == [("/api/matches/", {"bot": ["1234"], "ordering": ["id"]}, "Token fake-token")] * 2
 

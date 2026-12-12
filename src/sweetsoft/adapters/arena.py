@@ -43,9 +43,7 @@ class ArenaAdapter:
                     if match_id in seen_match_ids:
                         raise ToolError("external_bad_response", "AI Arena повторила id матча")
                     seen_match_ids.add(match_id)
-                    # Иначе незавершённый матч занял бы id до появления его результата.
-                    if match["result"] is not None:
-                        matches.append(match)
+                    matches.append(match)
                 if page["next"] is None:
                     break
                 next_url = url.join(page["next"])

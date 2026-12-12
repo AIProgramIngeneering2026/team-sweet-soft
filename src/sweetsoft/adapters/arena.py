@@ -70,7 +70,10 @@ class ArenaAdapter:
 
         if response.status_code != 200:
             raise ToolError("external_bad_response", f"AI Arena ответила HTTP {response.status_code}")
-        media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        content_types = response.headers.get_list("Content-Type")
+        if len(content_types) != 1:
+            raise ToolError("external_bad_response", "Ожидался ровно один заголовок Content-Type от AI Arena")
+        media_type = content_types[0].partition(";")[0].strip().lower()
         if media_type != "application/json":
             raise ToolError("external_bad_response", "Ожидался Content-Type application/json от AI Arena")
 

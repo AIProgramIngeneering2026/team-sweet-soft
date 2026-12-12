@@ -70,7 +70,7 @@ async def test_arena_sync_counts_all_matches_and_stores_only_new_results(
     matches = completed.copy()
     if has_pending_match:
         matches.append({"id": 200, "result": None})
-    with serve_arena(matches, content_type=content_type) as (base_url, requests):
+    with serve_arena(matches, content_types=(content_type,)) as (base_url, requests):
         monkeypatch.setenv("SWEETSOFT_ARENA_BASE_URL", base_url)
         async with app.router.lifespan_context(app):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -114,8 +114,12 @@ async def check_bad_response(arena_db, monkeypatch, matches, **response_options)
 @pytest.mark.anyio
 @pytest.mark.parametrize("response_options", [
     {"status": 206},
-    {"content_type": "text/html"},
-    {"content_type": None},
+    {"content_types": ("text/html",)},
+    {"content_types": ()},
+    pytest.param(
+        {"content_types": ("application/json; charset=utf-8", "text/html")},
+        id="conflicting-content-types",
+    ),
 ])
 async def test_arena_sync_rejects_bad_http_contract(arena_db, monkeypatch, matches, response_options):
     await check_bad_response(arena_db, monkeypatch, matches, **response_options)

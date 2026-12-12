@@ -2,15 +2,17 @@
 
 ## 6.2. Контракт HTTP
 
-Для каждой страницы `GET /api/matches/` адаптер ожидает статус `200 OK` и обязательный
+Для каждой страницы `GET /api/matches/` адаптер ожидает статус `200 OK` и ровно один
 заголовок `Content-Type: application/json`. Регистр типа и параметры вроде
 `charset=utf-8` допускаются. Статусы 429 и 5xx относятся к временной
-недоступности зависимости. Любой другой статус, кроме 200, отсутствие
-Content-Type или неверный тип данных дают `external_bad_response`.
+недоступности зависимости. Любой другой статус, кроме 200, отсутствие или повтор
+`Content-Type`, а также неверный тип данных дают `external_bad_response`.
 
 В [интеграционном тесте](../tests/test_arena_sync.py) локальный [fake](../tests/fake_arena.py)
 отдаёт читаемый JSON с пятью корректными матчами. В каждом случае меняется одно
-условие: статус 206, тип `text/html` или отсутствие заголовка Content-Type.
+условие: статус 206, тип `text/html`, отсутствие заголовка или два заголовка
+`Content-Type` со значениями `application/json; charset=utf-8` и `text/html`.
+Адаптер проверяет количество заголовков до разбора JSON.
 Для каждого нарушения тест проверяет один запрос к fake, состояние Job `failed`,
 код `external_bad_response`, отсутствие результата и пустую таблицу `arena_matches`.
 
@@ -46,19 +48,28 @@ Content-Type или неверный тип данных дают `external_bad_
 
 ### Прогон до и после исправления
 
-Из корня проекта в окружении с dev-зависимостями:
+Оба прогона используют девять тестов и локальный HTTP-сервер из коммита
+`309d31f`. Для первого прогона заменён только файл `src/sweetsoft/adapters/arena.py`
+на версию из `b55b7de39a2edebee79550961f21b6a65fb4165f` (второй родитель
+merge-коммита `157e1fa`). Добавленный тест проверяет конфликтующие заголовки.
+
+Для воспроизведения из корня проекта с активным окружением и dev-зависимостями
+создайте отдельную рабочую копию. Первый запуск должен показать пять ошибок.
+После восстановления адаптера запустите тот же набор повторно.
 
 ```bash
+git worktree add --detach ../arena-check 309d31f
+cd ../arena-check
+git restore --source=b55b7de -- src/sweetsoft/adapters/arena.py
+python -m pytest tests/test_arena_sync.py --tb=short
+git restore --source=309d31f -- src/sweetsoft/adapters/arena.py
 python -m pytest tests/test_arena_sync.py --tb=short
 ```
 
-Оба прогона использовали один набор тестов и локальный HTTP-сервер.
-В первом прогоне адаптер соответствовал коммиту `a470f22`.
-
-| Прогон | Тест `test_arena_sync_rejects_duplicate_match_id` | Итог по файлу |
+| Версия адаптера | Тест `test_arena_sync_rejects_duplicate_match_id` | Итог по файлу |
 |---|---|---|
-| До исправления | `assert 'done' == 'failed'`. Возвращены `fetched = 5`, `new_matches = 4`. В БД 4 строки. Три нарушения HTTP также завершились со статусом `done`. | `4 failed, 2 passed in 8.38s` |
-| После исправления | `failed`, `external_bad_response`, `result = null`. В БД 0 строк. | `6 passed in 7.66s` |
+| До исправления (`b55b7de`) | Job вернул `done`, `fetched = 5`, `new_matches = 4`. В БД 4 строки. Также упали четыре проверки HTTP. | `5 failed, 4 passed in 10.22s` |
+| После исправления (`309d31f`) | Job вернул `failed`, `external_bad_response`, `result = null`. В БД 0 строк. | `9 passed in 9.43s` |
 
 Для отдельного запуска регрессии:
 

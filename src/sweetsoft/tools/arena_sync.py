@@ -29,5 +29,7 @@ class ArenaSync:
         matches = self._adapter.fetch_matches(params["bot_id"], context.is_cancelled)
         new_matches = 0
         if not context.is_cancelled():
-            new_matches = self._store.save_arena_matches(matches)
+            # Незавершённый матч можно сохранить, когда появится его результат.
+            completed = [match for match in matches if match["result"] is not None]
+            new_matches = self._store.save_arena_matches(completed)
         return ToolResult(status="done", data={"fetched": len(matches), "new_matches": new_matches})

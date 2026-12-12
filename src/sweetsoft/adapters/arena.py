@@ -39,9 +39,7 @@ class ArenaAdapter:
                     match_id = match.get("id") if isinstance(match, dict) else None
                     if type(match_id) is not int or not 0 < match_id < 2**63 or "result" not in match:
                         raise ToolError("external_bad_response", "AI Arena вернула матч без допустимого id или результата")
-                    # Иначе незавершённый матч занял бы id до появления его результата.
-                    if match["result"] is not None:
-                        matches.append(match)
+                    matches.append(match)
                 if page["next"] is None:
                     break
                 next_url = url.join(page["next"])

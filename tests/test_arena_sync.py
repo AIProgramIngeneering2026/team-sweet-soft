@@ -35,17 +35,27 @@ async def run_arena_sync(client):
 
 
 @pytest.mark.anyio
-async def test_arena_sync_saves_five_matches_without_duplicates(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("completed_count", "has_pending_match"),
+    [(5, False), (1, True)],
+    ids=["five-completed", "one-completed-one-pending"],
+)
+async def test_arena_sync_counts_all_matches_and_stores_only_new_results(
+    tmp_path, monkeypatch, completed_count, has_pending_match
+):
     db_path = tmp_path / "arena.sqlite3"
     monkeypatch.delenv("SWEETSOFT_DATABASE_URL", raising=False)
     monkeypatch.setenv("SWEETSOFT_DB_PATH", str(db_path))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     command.upgrade(Config("alembic.ini"), "head")
 
-    matches = [
+    completed = [
         {"id": match_id, "result": {"match": match_id, "winner": 1234}}
-        for match_id in range(101, 106)
+        for match_id in range(101, 101 + completed_count)
     ]
+    matches = completed.copy()
+    if has_pending_match:
+        matches.append({"id": 200, "result": None})
     with serve_arena(matches) as (base_url, requests):
         monkeypatch.setenv("SWEETSOFT_ARENA_BASE_URL", base_url)
         monkeypatch.setenv("SWEETSOFT_ARENA_TOKEN", "fake-token")
@@ -54,20 +64,20 @@ async def test_arena_sync_saves_five_matches_without_duplicates(tmp_path, monkey
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 first = await run_arena_sync(client)
                 assert first["status"] == "done", first
-                assert first["result"]["data"] == {"fetched": 5, "new_matches": 5}
+                assert first["result"]["data"] == {"fetched": len(matches), "new_matches": completed_count}
 
                 with closing(sqlite3.connect(db_path)) as connection:
                     stored = connection.execute(
                         "SELECT arena_match_id, payload FROM arena_matches ORDER BY arena_match_id"
                     ).fetchall()
                 assert [(match_id, json.loads(payload)) for match_id, payload in stored] == [
-                    (match["id"], match) for match in matches
+                    (match["id"], match) for match in completed
                 ]
 
                 second = await run_arena_sync(client)
                 assert second["status"] == "done", second
-                assert second["result"]["data"] == {"fetched": 5, "new_matches": 0}
+                assert second["result"]["data"] == {"fetched": len(matches), "new_matches": 0}
                 with closing(sqlite3.connect(db_path)) as connection:
-                    assert connection.execute("SELECT COUNT(*) FROM arena_matches").fetchone() == (5,)
+                    assert connection.execute("SELECT COUNT(*) FROM arena_matches").fetchone() == (completed_count,)
 
     assert requests == [("/api/matches/", {"bot": ["1234"], "ordering": ["id"]}, "Token fake-token")] * 2

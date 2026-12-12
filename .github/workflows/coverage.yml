@@ -34,6 +34,8 @@ jobs:
           python-version: "3.10"
       - name: Install dependencies
         run: make install
+      - name: Test AI Arena integration with a local fake
+        run: python -m pytest tests/test_arena_sync.py
       - name: Run tests and enforce coverage thresholds
         env:
           SWEETSOFT_TEST_POSTGRES_URL: postgresql://sweetsoft:sweetsoft@127.0.0.1:${{ job.services.postgres.ports[5432] }}/sweetsoft_test

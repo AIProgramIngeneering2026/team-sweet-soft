@@ -26,7 +26,10 @@ class ArenaSync:
         return []
 
     def run(self, params: dict[str, Any], context: RunContext) -> ToolResult:
-        matches = self._adapter.fetch_matches(params["bot_id"], context.is_cancelled)
+        matches = self._adapter.fetch_matches(
+            params["bot_id"], context.is_cancelled,
+            job_id=context.job_id, correlation_id=context.correlation_id,
+        )
         new_matches = 0
         if not context.is_cancelled():
             # Незавершённый матч можно сохранить, когда появится его результат.

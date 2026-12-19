@@ -17,6 +17,7 @@ BASE, CAND = "base-1", "cand-1"
 @dataclass
 class Context:
     correlation_id: str = "test"
+    job_id: str = "job-test"
 
     def is_cancelled(self) -> bool:
         return False

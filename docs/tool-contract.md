@@ -32,6 +32,7 @@ class ToolError(Exception):
 
 
 class RunContext(Protocol):
+    job_id: str
     correlation_id: str
 
     def is_cancelled(self) -> bool:
@@ -51,7 +52,7 @@ class Tool(Protocol):
 
 ## Что получает Tool
 
-`validate` получает `params` из тела `POST /runs` как есть. `run` получает те же `params`, уже проверенные, и `context`: `correlation_id` для логов и способ узнать, что Job отменили. Доступ к хранилищу и к адаптеру AI Arena Tool получает при создании, через конструктор. Сам Tool не знает, PostgreSQL там или fake.
+`validate` получает `params` из тела `POST /runs` как есть. `run` получает те же `params`, уже проверенные, и `context` с `job_id`, `correlation_id` запроса создания для логов и способом узнать, что Job отменили. Доступ к хранилищу и к адаптеру AI Arena Tool получает при создании, через конструктор. Сам Tool не знает, PostgreSQL там или fake.
 
 ## Что возвращает Tool
 

@@ -14,11 +14,12 @@ from starlette.exceptions import HTTPException
 from sweetsoft.core.errors import IdempotencyKeyConflict, InvalidTransition, UnknownTool
 from sweetsoft.core.tool import ParamError
 from sweetsoft.storage.sql import SchemaVersionMismatch
+from sweetsoft.event_log import log_event
 
-log = logging.getLogger(__name__)
 CORRELATION_ID_HEADER = "X-Correlation-ID"
 CORRELATION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 BODY_HEADERS = {"content-type", "content-length", "content-encoding", "transfer-encoding"}
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
 
 
 class APIError(Exception):
@@ -60,8 +61,13 @@ def install_error_handling(app: FastAPI) -> None:
         except Exception as exc:
             response = await error_response(request, exc)
         response.headers[CORRELATION_ID_HEADER] = correlation_id
-        log.info("%s %s %s", request.method, request.url.path, response.status_code,
-                 extra={"correlation_id": correlation_id})
+        log_event(logging.INFO, "http_response",
+                  correlation_id=correlation_id,
+                  job_id=getattr(request.state, "job_id", None),
+                  method=request.method if request.method in HTTP_METHODS else "OTHER",
+                  route=getattr(request.scope.get("route"), "path", None),
+                  http_status=response.status_code,
+                  error_code=getattr(request.state, "error_code", None))
         return response
 
     app.add_exception_handler(RequestValidationError, error_response)
@@ -97,8 +103,8 @@ async def error_response(request: Request, exc: Exception) -> Response:
     elif isinstance(exc, (SQLAlchemyError, SchemaVersionMismatch)):
         error = APIError(503, "service_unavailable", "БД недоступна")
     else:
-        log.exception("Ошибка HTTP-запроса", extra={"correlation_id": request.state.correlation_id})
         error = APIError(500, "internal_error", "Внутренняя ошибка сервиса")
+    request.state.error_code = error.code
     body = {"code": error.code, "message": str(error), "correlation_id": request.state.correlation_id}
     if error.details is not None:
         body["details"] = [{"field": item.field, "message": item.message} for item in error.details]

@@ -62,6 +62,7 @@ class ToolError(Exception):
 
 @runtime_checkable
 class RunContext(Protocol):
+    job_id: str
     correlation_id: str
 
     def is_cancelled(self) -> bool:

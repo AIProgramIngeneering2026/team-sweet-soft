@@ -15,6 +15,7 @@ from sweetsoft.tools.series_summary import MAX_REPLAY_BYTES, SeriesSummary, win_
 @dataclass
 class Context:
     correlation_id: str = "test"
+    job_id: str = "job-test"
     cancel_after: int | None = None  # после скольких проверок Job считается отмененным
     checks: int = 0
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from typing import Any
 import httpx
 
 from sweetsoft.core.tool import ToolError
+from sweetsoft.event_log import log_event
 
 DEFAULT_BASE_URL = "https://aiarena.net"
 DEFAULT_TIMEOUT = 10.0
@@ -38,17 +40,23 @@ class ArenaAdapter:
         self._timeout = timeout
         self._deadline = deadline
 
-    def fetch_matches(self, bot_id: int, is_cancelled: Callable[[], bool]) -> list[dict[str, Any]]:
+    def fetch_matches(
+        self, bot_id: int, is_cancelled: Callable[[], bool], *,
+        job_id: str | None = None, correlation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         # Dispatcher запускает синхронный Tool в рабочем потоке.
-        return asyncio.run(self._fetch_with_deadline(bot_id, is_cancelled))
+        log_fields = {"job_id": job_id, "correlation_id": correlation_id, "tool": "arena_sync"}
+        return asyncio.run(self._fetch_with_deadline(bot_id, is_cancelled, log_fields))
 
     async def _fetch_with_deadline(
-        self, bot_id: int, is_cancelled: Callable[[], bool]
+        self, bot_id: int, is_cancelled: Callable[[], bool], log_fields: dict[str, str | None],
     ) -> list[dict[str, Any]]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._deadline
         try:
-            matches = await asyncio.wait_for(self._fetch_matches(bot_id, is_cancelled, deadline), self._deadline)
+            matches = await asyncio.wait_for(
+                self._fetch_matches(bot_id, is_cancelled, deadline, log_fields), self._deadline
+            )
             if loop.time() < deadline:
                 return matches
         except asyncio.TimeoutError:
@@ -56,19 +64,23 @@ class ArenaAdapter:
         raise ToolError("external_unavailable", "Истёк общий срок ожидания AI Arena")
 
     async def _fetch_matches(
-        self, bot_id: int, is_cancelled: Callable[[], bool], deadline: float
+        self, bot_id: int, is_cancelled: Callable[[], bool], deadline: float,
+        log_fields: dict[str, str | None],
     ) -> list[dict[str, Any]]:
         url = self._matches_url.copy_merge_params({"bot": bot_id, "ordering": "id"})
         visited: set[httpx.URL] = set()
         seen_match_ids: set[int] = set()
         matches: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(headers=self._headers, timeout=self._timeout) as client:
+        headers = self._headers.copy()
+        if log_fields["correlation_id"] is not None:
+            headers["X-Correlation-ID"] = log_fields["correlation_id"]
+        async with httpx.AsyncClient(headers=headers, timeout=self._timeout) as client:
             while True:
                 if url in visited:
                     raise ToolError("external_bad_response", "AI Arena повторила ссылку на страницу")
                 visited.add(url)
 
-                response = await self._request_page(client, url, is_cancelled, deadline)
+                response = await self._request_page(client, url, is_cancelled, deadline, log_fields)
                 if response is None:
                     break
                 page = self._parse_page(response)
@@ -93,7 +105,8 @@ class ArenaAdapter:
         return matches
 
     async def _request_page(
-        self, client: httpx.AsyncClient, url: httpx.URL, is_cancelled: Callable[[], bool], deadline: float
+        self, client: httpx.AsyncClient, url: httpx.URL, is_cancelled: Callable[[], bool], deadline: float,
+        log_fields: dict[str, str | None],
     ) -> httpx.Response | None:
         loop = asyncio.get_running_loop()
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -103,16 +116,27 @@ class ArenaAdapter:
             if remaining <= 0:
                 raise asyncio.TimeoutError
             delay = 0.0
+            log_event(logging.INFO, "arena_attempt_started", **log_fields, attempt=attempt)
             try:
                 response = await asyncio.wait_for(client.get(url), min(self._timeout, remaining))
             except (asyncio.TimeoutError, httpx.TimeoutException):
+                log_event(logging.WARNING, "arena_attempt_finished", **log_fields,
+                          attempt=attempt, outcome="timeout")
                 if remaining <= self._timeout:
                     raise asyncio.TimeoutError from None
                 message = "Истёк таймаут запроса к AI Arena"
             except httpx.RequestError:
+                log_event(logging.WARNING, "arena_attempt_finished", **log_fields,
+                          attempt=attempt, outcome="request_error")
                 raise ToolError("external_unavailable", "AI Arena недоступна") from None
+            except asyncio.CancelledError:
+                log_event(logging.WARNING, "arena_attempt_finished", **log_fields,
+                          attempt=attempt, outcome="interrupted")
+                raise
             else:
                 status = response.status_code
+                log_event(logging.INFO if status == 200 else logging.WARNING, "arena_attempt_finished",
+                          **log_fields, attempt=attempt, outcome="response", http_status=status)
                 if status != 429 and not 500 <= status < 600:
                     return response
                 message = f"AI Arena ответила HTTP {status}"

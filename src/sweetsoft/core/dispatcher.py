@@ -13,8 +13,7 @@ from sweetsoft.core.errors import InvalidTransition
 from sweetsoft.core.registry import Registry
 from sweetsoft.core.store import Job, JobStore
 from sweetsoft.core.tool import ToolError, ToolResult
-
-log = logging.getLogger(__name__)
+from sweetsoft.event_log import log_event
 
 INTERNAL_ERROR = "internal_error"
 RESTART_MESSAGE = "выполнение прервано перезапуском сервиса"
@@ -43,19 +42,23 @@ class Dispatcher:
         if job is None:
             return None
         context = StoreRunContext(job.id, self._store, job.correlation_id)
+        log_event(logging.INFO, "job_started", job_id=job.id, tool=job.tool,
+                  correlation_id=job.correlation_id, status="running")
         try:
             tool = self._registry.get(job.tool)
             result = tool.run(job.params, context)
             if not isinstance(result, ToolResult):
                 raise TypeError(f"Tool {job.tool} вернул {type(result).__name__} вместо ToolResult")
         except ToolError as exc:
-            self._finish(job, "failed", error_code=exc.code, error_message=exc.message)
+            finished = self._finish(job, "failed", error_code=exc.code, error_message=exc.message)
         except Exception:
-            log.exception("Tool упал, Job %s", job.id, extra={"correlation_id": job.correlation_id})
-            self._finish(job, "failed", error_code=INTERNAL_ERROR, error_message="внутренняя ошибка Tool")
+            finished = self._finish(
+                job, "failed", error_code=INTERNAL_ERROR, error_message="внутренняя ошибка Tool",
+            )
         else:
-            self._finish(job, result.status, result=result)
-        return self._store.get(job.id)
+            finished = self._finish(job, result.status, result=result)
+        log_job_finished(finished)
+        return finished
 
     def _finish(
         self,
@@ -65,9 +68,9 @@ class Dispatcher:
         result: ToolResult | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
-    ) -> None:
+    ) -> Job:
         try:
-            self._store.transition(
+            return self._store.transition(
                 job.id,
                 to_state,
                 reason=error_code,
@@ -78,12 +81,17 @@ class Dispatcher:
             )
         except InvalidTransition:
             # Пока Tool работал, Job отменили. Итог Tool отбрасывается, Job остается cancelled.
-            log.warning(
-                "Итог Tool для Job %s отброшен: Job уже %s",
-                job.id,
-                self._store.get(job.id).state,
-                extra={"correlation_id": job.correlation_id},
-            )
+            finished = self._store.get(job.id)
+            log_event(logging.WARNING, "job_outcome_discarded", job_id=job.id,
+                      tool=job.tool, correlation_id=job.correlation_id,
+                      status=finished.state)
+            return finished
+
+
+def log_job_finished(job: Job) -> None:
+    log_event(logging.ERROR if job.state == "failed" else logging.INFO, "job_finished",
+              job_id=job.id, tool=job.tool, correlation_id=job.correlation_id,
+              status=job.state, error_code=job.error_code)
 
 
 def recover_after_restart(store: JobStore) -> list[Job]:
@@ -92,8 +100,9 @@ def recover_after_restart(store: JobStore) -> list[Job]:
     Tool, которые работали до перезапуска, пропали, ответа от них не будет. Поэтому все Job
     в running уходят в failed с internal_error. Job в queued остаются и выполняются после старта.
     """
-    return [
-        store.transition(
+    recovered = []
+    for job in store.list_by_state("running"):
+        finished = store.transition(
             job.id,
             "failed",
             reason=INTERNAL_ERROR,
@@ -101,5 +110,6 @@ def recover_after_restart(store: JobStore) -> list[Job]:
             error_code=INTERNAL_ERROR,
             error_message=RESTART_MESSAGE,
         )
-        for job in store.list_by_state("running")
-    ]
+        log_job_finished(finished)
+        recovered.append(finished)
+    return recovered

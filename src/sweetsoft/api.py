@@ -24,12 +24,13 @@ from starlette.concurrency import run_in_threadpool
 from sweetsoft.adapters.arena import DEFAULT_BASE_URL, DEFAULT_DEADLINE, DEFAULT_TIMEOUT, ArenaAdapter
 from sweetsoft.api_errors import APIError, CORRELATION_ID_HEADER, install_error_handling, validation_details
 from sweetsoft.api_models import Error, Health, Run, RunList, ToolList
-from sweetsoft.core.dispatcher import Dispatcher, recover_after_restart
+from sweetsoft.core.dispatcher import Dispatcher, log_job_finished, recover_after_restart
 from sweetsoft.core.errors import InvalidTransition
 from sweetsoft.core.job import Job, JobState
 from sweetsoft.core.registry import Registry
 from sweetsoft.core.store import Job as StoredJob
 from sweetsoft.core.tool import ParamError
+from sweetsoft.event_log import application_logging, log_event
 from sweetsoft.storage import create_job_store
 from sweetsoft.storage.sql import SQLJobStore, SchemaVersionMismatch
 from sweetsoft.tools.ab_compare import AbCompare
@@ -37,11 +38,13 @@ from sweetsoft.tools.arena_sync import ArenaSync
 from sweetsoft.tools.sc2_replay_parser import SC2ReplayParser
 from sweetsoft.tools.series_summary import SeriesSummary
 
-log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 100 * 1024 * 1024
 IDEMPOTENCY_KEY_PATTERN = r"^[!-~]+$"
 RUN_ID_PARAMETER = {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
-CORRELATION_HEADER = {CORRELATION_ID_HEADER: {"schema": {"type": "string"}}}
+CORRELATION_HEADER = {CORRELATION_ID_HEADER: {
+    "description": "Уникальный UUID, назначенный сервисом текущему HTTP-запросу",
+    "schema": {"type": "string", "format": "uuid"},
+}}
 RUN_CREATION_HEADERS = {**CORRELATION_HEADER, "Location": {"schema": {"type": "string"}}}
 
 
@@ -79,7 +82,7 @@ async def run_worker(store: SQLJobStore, registry: Registry, wake: asyncio.Event
             if await run_in_threadpool(dispatcher.run_next) is not None:
                 continue
         except (SQLAlchemyError, SchemaVersionMismatch):
-            log.debug("Очередь недоступна, диспетчер повторит попытку", exc_info=True)
+            log_event(logging.DEBUG, "worker_database_unavailable", error_code="service_unavailable")
         try:
             await asyncio.wait_for(wake.wait(), timeout=0.5)
         except asyncio.TimeoutError:
@@ -88,22 +91,23 @@ async def run_worker(store: SQLJobStore, registry: Registry, wake: asyncio.Event
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    store = create_job_store()
-    wake, stop = asyncio.Event(), asyncio.Event()
-    try:
-        registry = create_registry(store)
-        app.state.job_store = store
-        app.state.registry = registry
-        app.state.wake_worker = wake
-        worker = asyncio.create_task(run_worker(store, registry, wake, stop))
+    with application_logging():
+        store = create_job_store()
+        wake, stop = asyncio.Event(), asyncio.Event()
         try:
-            yield
+            registry = create_registry(store)
+            app.state.job_store = store
+            app.state.registry = registry
+            app.state.wake_worker = wake
+            worker = asyncio.create_task(run_worker(store, registry, wake, stop))
+            try:
+                yield
+            finally:
+                stop.set()
+                wake.set()
+                await worker
         finally:
-            stop.set()
-            wake.set()
-            await worker
-    finally:
-        store.close()
+            store.close()
 
 
 app = FastAPI(title="Sweet Soft", lifespan=lifespan)
@@ -245,6 +249,7 @@ async def create_run(
         create_queued_job, request.app.state.job_store, request.app.state.registry,
         payload, request.state.correlation_id, key,
     )
+    request.state.job_id = job.id
     headers = {"Location": f"/runs/{job.id}"}
     if created:
         request.app.state.wake_worker.set()
@@ -289,6 +294,7 @@ def normalized_run_id(run_id: str) -> str:
 )
 def get_run(request: Request) -> dict:
     run_id = normalized_run_id(request.path_params["run_id"])
+    request.state.job_id = run_id
     store = request.app.state.job_store
     store.check_health()
     try:
@@ -305,6 +311,7 @@ def get_run(request: Request) -> dict:
 )
 def cancel_run(request: Request) -> dict:
     run_id = normalized_run_id(request.path_params["run_id"])
+    request.state.job_id = run_id
     store = request.app.state.job_store
     store.check_health()
     try:
@@ -314,6 +321,8 @@ def cancel_run(request: Request) -> dict:
         )
     except KeyError:
         raise APIError.run_not_found() from None
+    if job.history[-1].from_state != JobState.RUNNING:
+        log_job_finished(job)
     return run_payload(job)
 
 

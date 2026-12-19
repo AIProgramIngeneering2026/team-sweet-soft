@@ -46,6 +46,32 @@ API:
 
 Полный контракт API: [docs/api/openapi.yaml](docs/api/openapi.yaml). Как работает повторный запрос с `Idempotency-Key`: [ADR-0002](docs/adr/0002-idempotency-key.md).
 
+## Запуск из чистого клона
+
+Из корня репозитория запустите Docker Compose v2 с поддержкой `--wait`. Достаточно настроек по умолчанию, без файла `.env`, токена AI Arena и клиента StarCraft II.
+
+```bash
+docker compose up --build --wait
+```
+
+Compose запускает PostgreSQL 16 и локальный fake AI Arena. После их готовности контейнер API применяет миграции Alembic и запускает Uvicorn с одним worker. Команда ждёт успешного ответа `/health`. Для проверки выполните
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+```
+
+Ожидается HTTP 200 и `{"status":"ok","checks":{"db":"ok"}}`. При ошибке запуска посмотрите `docker compose logs api db fake-arena`.
+
+Для локальной разработки PostgreSQL использует `trust` во внутренней сети `database`, доступной контейнерам API и тестов. На хост опубликован только API на loopback. Порт меняется через `SWEETSOFT_PORT`. В [примере конфигурации](.env.example) также указаны таймауты и статус fake. По умолчанию fake возвращает один завершённый матч с ID 101. Для проверки отказа задайте `FAKE_ARENA_STATUS=500` в `.env` и повторите команду запуска. [Разбор отказа по журналу](docs/arena-failure.md).
+
+Полный набор тестов, включая PostgreSQL во временных схемах, запускается отдельной командой.
+
+```bash
+docker compose run --build --rm tests
+```
+
+Остановить сервисы и сохранить данные PostgreSQL в томе `pgdata` можно командой `docker compose down`.
+
 ## Хранилище прогонов
 
 По умолчанию используется файл SQLite `sweetsoft.sqlite3`. Путь к файлу можно задать через `SWEETSOFT_DB_PATH`. Для PostgreSQL создайте базу и задайте `SWEETSOFT_DATABASE_URL`, например `postgresql://sweetsoft@localhost:5432/sweetsoft`. Alembic и HTTP-приложение выбирают базу по одной конфигурации. Пример переменных есть в [`.env.example`](.env.example).

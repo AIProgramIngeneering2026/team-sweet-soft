@@ -1,0 +1,69 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: sweetsoft
+      POSTGRES_DB: sweetsoft
+      POSTGRES_HOST_AUTH_METHOD: trust
+    networks: [database]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sweetsoft", "-d", "sweetsoft"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  fake-arena:
+    build:
+      context: .
+      target: fake
+    environment:
+      FAKE_ARENA_STATUS: ${FAKE_ARENA_STATUS:-200}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      target: api
+    networks: [default, database]
+    depends_on:
+      db:
+        condition: service_healthy
+      fake-arena:
+        condition: service_healthy
+    environment:
+      SWEETSOFT_DATABASE_URL: postgresql://sweetsoft@db:5432/sweetsoft
+      SWEETSOFT_ARENA_BASE_URL: http://fake-arena:8080
+      SWEETSOFT_ARENA_TIMEOUT: ${SWEETSOFT_ARENA_TIMEOUT:-10}
+      SWEETSOFT_ARENA_DEADLINE: ${SWEETSOFT_ARENA_DEADLINE:-30}
+    ports:
+      - "127.0.0.1:${SWEETSOFT_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: tests
+    networks: [database, default]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SWEETSOFT_TEST_POSTGRES_URL: postgresql://sweetsoft@db:5432/sweetsoft
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  pgdata:

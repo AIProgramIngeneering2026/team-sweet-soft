@@ -1,0 +1,13 @@
+**
+!pyproject.toml
+!alembic.ini
+!src/
+!src/**
+!tests/
+!tests/**
+!docs/
+!docs/api/
+!docs/api/openapi.yaml
+**/__pycache__/
+**/*.egg-info/
+**/*.pyc

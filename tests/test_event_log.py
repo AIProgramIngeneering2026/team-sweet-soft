@@ -4,6 +4,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from time import monotonic
+from uuid import UUID
 
 import httpx
 import pytest
@@ -126,7 +127,7 @@ async def test_logs_do_not_include_user_content_or_exception_messages(database, 
                     },
                 }, headers={"Authorization": f"Bearer {secret}", "X-Correlation-ID": "create-secret-test"})
                 assert created.status_code == 201
-                assert created.headers["X-Correlation-ID"] == "create-secret-test"
+                assert UUID(created.headers["X-Correlation-ID"]).version == 4
                 job, _ = await finish_job(client, created)
                 assert job["status"] == "failed"
                 assert job["error_code"] == "internal_error"
@@ -174,7 +175,45 @@ async def test_creation_correlation_id_is_sent_to_arena(database, monkeypatch):
             assert created.status_code == 201
             job, _ = await finish_job(client, created)
     assert job["status"] == "done"
-    assert sent == ["arena-create"]
+    assert sent == [created.headers["X-Correlation-ID"]]
+    assert sent[0] != "arena-create"
+
+
+@pytest.mark.anyio
+async def test_repeated_client_correlation_id_has_distinct_request_ids(database, monkeypatch, capsys):
+    repeated_headers = {"X-Correlation-ID": "same-id"}
+    with serve_arena([]) as (base_url, _):
+        monkeypatch.setenv("SWEETSOFT_ARENA_BASE_URL", base_url)
+        async with api.app.router.lifespan_context(api.app):
+            async with AsyncClient(transport=ASGITransport(app=api.app), base_url="http://test") as client:
+                created = await client.post("/runs", json={
+                    "tool": "arena_sync", "params": {"bot_id": 1234},
+                }, headers=repeated_headers)
+                assert created.status_code == 201
+                job, _ = await finish_job(client, created)
+                assert job["status"] == "done"
+                reads = [
+                    await client.get(created.headers["Location"], headers=repeated_headers)
+                    for _ in range(2)
+                ]
+
+    responses = [created, *reads]
+    request_ids = [response.headers["X-Correlation-ID"] for response in responses]
+    assert len(set(request_ids)) == 3
+    assert all(UUID(request_id).version == 4 for request_id in request_ids)
+    assert all(response.status_code == 200 and response.json()["id"] == job["id"] for response in reads)
+    events = read_events(capsys.readouterr().out)
+    related = [event for event in events if event.get("job_id") == job["id"]]
+    requests = [event for event in related if event.get("client_correlation_id") == "same-id"]
+    assert [(event["method"], event["correlation_id"]) for event in requests] == [
+        ("POST", request_ids[0]), ("GET", request_ids[1]), ("GET", request_ids[2]),
+    ]
+    background = [event for event in related if event["event"].startswith(("job_", "arena_attempt_"))]
+    assert {event["event"] for event in background} == {
+        "job_started", "job_finished", "arena_attempt_started", "arena_attempt_finished",
+    }
+    assert all(event["correlation_id"] == request_ids[0] for event in background)
+    assert all(transition["correlation_id"] == request_ids[0] for transition in job["history"])
 
 
 @pytest.mark.anyio

@@ -41,7 +41,10 @@ from sweetsoft.tools.series_summary import SeriesSummary
 MAX_BODY_BYTES = 100 * 1024 * 1024
 IDEMPOTENCY_KEY_PATTERN = r"^[!-~]+$"
 RUN_ID_PARAMETER = {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
-CORRELATION_HEADER = {CORRELATION_ID_HEADER: {"schema": {"type": "string"}}}
+CORRELATION_HEADER = {CORRELATION_ID_HEADER: {
+    "description": "Уникальный UUID, назначенный сервисом текущему HTTP-запросу",
+    "schema": {"type": "string", "format": "uuid"},
+}}
 RUN_CREATION_HEADERS = {**CORRELATION_HEADER, "Location": {"schema": {"type": "string"}}}
 
 

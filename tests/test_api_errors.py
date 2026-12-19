@@ -1,3 +1,5 @@
+from uuid import UUID
+
 import pytest
 from fastapi import Depends, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
@@ -39,11 +41,13 @@ async def test_http_exception_preserves_status_and_headers(status, header, value
 
     assert response.status_code == status
     assert response.headers[header] == value
-    assert response.headers["X-Correlation-ID"] == "http-error-test"
+    correlation_id = response.headers["X-Correlation-ID"]
+    assert UUID(correlation_id).version == 4
+    assert correlation_id != "http-error-test"
     assert response.headers["Content-Type"] == "application/json"
     assert int(response.headers["Content-Length"]) == len(response.content)
     assert response.json() == {
-        "error": {"code": "http_error", "message": message, "correlation_id": "http-error-test"},
+        "error": {"code": "http_error", "message": message, "correlation_id": correlation_id},
     }
 
 

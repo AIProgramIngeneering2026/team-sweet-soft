@@ -52,9 +52,9 @@ def validation_details(errors: list[dict]) -> APIError:
 def install_error_handling(app: FastAPI) -> None:
     @app.middleware("http")
     async def handle_api_request(request: Request, call_next):
-        correlation_id = request.headers.get(CORRELATION_ID_HEADER, "")
-        if not CORRELATION_ID.fullmatch(correlation_id):
-            correlation_id = str(uuid4())
+        correlation_id = str(uuid4())
+        incoming_id = request.headers.get(CORRELATION_ID_HEADER, "")
+        client_correlation_id = incoming_id if CORRELATION_ID.fullmatch(incoming_id) else None
         request.state.correlation_id = correlation_id
         try:
             response = await call_next(request)
@@ -63,6 +63,7 @@ def install_error_handling(app: FastAPI) -> None:
         response.headers[CORRELATION_ID_HEADER] = correlation_id
         log_event(logging.INFO, "http_response",
                   correlation_id=correlation_id,
+                  client_correlation_id=client_correlation_id,
                   job_id=getattr(request.state, "job_id", None),
                   method=request.method if request.method in HTTP_METHODS else "OTHER",
                   route=getattr(request.scope.get("route"), "path", None),

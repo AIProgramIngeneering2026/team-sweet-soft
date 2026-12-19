@@ -146,26 +146,27 @@ async def test_health_after_migrating_empty_sqlite_returns_ready(database_path, 
 async def test_create_read_list_and_cancel_finished_run(client, contract):
     replay = game("A", "Alpha", "win")
     payload = {"tool": "series_summary", "params": {"bot_name": "X", "replays": [upload(replay)]}}
-    created = assert_response(
-        contract, "/runs", "post",
-        await client.post("/runs", json=payload, headers={
-            "X-Correlation-ID": "create.1",
-            "Content-Type": "application/json; charset=utf-8",
-        }), 201
-    )
+    response = await client.post("/runs", json=payload, headers={
+        "X-Correlation-ID": "create.1",
+        "Content-Type": "application/json; charset=utf-8",
+    })
+    created = assert_response(contract, "/runs", "post", response, 201)
+    correlation_id = response.headers["X-Correlation-ID"]
     run_path = f"/runs/{created['id']}"
     assert created["status"] == "queued"
     assert created["params"]["replays"] == [
         {"name": "game.SC2Replay", "sha256": hashlib.sha256(replay).hexdigest(), "size_bytes": len(replay)}
     ]
     assert [event["to"] for event in created["history"]] == ["created", "queued"]
-    assert all(event["correlation_id"] == "create.1" for event in created["history"])
+    assert correlation_id != "create.1"
+    assert all(event["correlation_id"] == correlation_id for event in created["history"])
 
     finished = await wait_for_finished(client, contract, run_path)
     assert finished["status"] == "done"
     assert finished["result"]["data"]["wins"] == 1
     assert finished["result"]["data"]["win_rate"] == 100.0
     assert [event["to"] for event in finished["history"]] == ["created", "queued", "running", "done"]
+    assert all(event["correlation_id"] == correlation_id for event in finished["history"])
 
     page = assert_response(
         contract, "/runs", "get", await client.get("/runs?status=done&tool=series_summary&limit=1"), 200

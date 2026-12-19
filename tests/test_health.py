@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from uuid import UUID
@@ -9,7 +10,7 @@ from health_client import request_health
 
 
 @pytest.mark.parametrize("incoming_id", [None, "health-check.1", "invalid id"])
-def test_health_checks_migrated_sqlite_and_returns_correlation_id(tmp_path, monkeypatch, incoming_id):
+def test_health_checks_migrated_sqlite_and_returns_correlation_id(tmp_path, monkeypatch, incoming_id, capsys):
     monkeypatch.delenv("SWEETSOFT_DATABASE_URL", raising=False)
     monkeypatch.setenv("SWEETSOFT_DB_PATH", str(tmp_path / "health.sqlite3"))
     command.upgrade(Config("alembic.ini"), "head")
@@ -19,11 +20,13 @@ def test_health_checks_migrated_sqlite_and_returns_correlation_id(tmp_path, monk
 
     assert response.status_code == 200
     correlation_id = response.headers["X-Correlation-ID"]
-    if incoming_id == "health-check.1":
-        assert correlation_id == incoming_id
-    else:
-        assert UUID(correlation_id).version == 4
+    assert UUID(correlation_id).version == 4
+    assert correlation_id != incoming_id
     assert response.json() == {"status": "ok", "checks": {"db": "ok"}}
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    event = next(event for event in events if event["event"] == "http_response")
+    assert event["correlation_id"] == correlation_id
+    assert event["client_correlation_id"] == ("health-check.1" if incoming_id == "health-check.1" else None)
 
 
 def test_health_returns_contract_error_when_database_is_unavailable(tmp_path, monkeypatch):
@@ -62,11 +65,13 @@ def test_health_rejects_schema_without_current_revision(tmp_path, monkeypatch, v
     response = request_health({"X-Correlation-ID": "health-check.1"})
 
     assert response.status_code == 503
-    assert response.headers["X-Correlation-ID"] == "health-check.1"
+    correlation_id = response.headers["X-Correlation-ID"]
+    assert UUID(correlation_id).version == 4
+    assert correlation_id != "health-check.1"
     assert response.json() == {
         "error": {
             "code": "service_unavailable",
             "message": "БД недоступна",
-            "correlation_id": "health-check.1",
+            "correlation_id": correlation_id,
         }
     }

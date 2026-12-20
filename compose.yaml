@@ -44,9 +44,9 @@ services:
     ports:
       - "127.0.0.1:${SWEETSOFT_PORT:-8000}:8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5).close()"]
       interval: 3s
-      timeout: 5s
+      timeout: 7s
       retries: 20
 
   tests:

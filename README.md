@@ -40,7 +40,9 @@ API:
 | `GET /runs` | список прогонов |
 | `POST /runs/{id}/cancel` | отменить прогон |
 | `GET /tools` | список доступных исполнителей |
-| `GET /health` | состояние сервиса, включая проверку БД |
+| `GET /health/live` | отвечает ли HTTP-приложение (liveness) |
+| `GET /health/ready` | готово ли приложение принимать Job (readiness) |
+| `GET /health` | прежний адрес проверки готовности |
  
 Все ошибки приходят в одном формате: `{"error": {"code", "message", "correlation_id"}}`.
 
@@ -54,10 +56,10 @@ API:
 docker compose up --build --wait
 ```
 
-Compose запускает PostgreSQL 16 и локальный fake AI Arena. После их готовности контейнер API применяет миграции Alembic и запускает Uvicorn с одним worker. Команда ждёт успешного ответа `/health`. Для проверки выполните
+Compose запускает PostgreSQL 16 и локальный fake AI Arena. После их готовности контейнер API применяет миграции Alembic и запускает Uvicorn с одним worker. Команда ждет успешного ответа `/health/ready`. Для проверки выполните
 
 ```bash
-curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
 Ожидается HTTP 200 и `{"status":"ok","checks":{"db":"ok"}}`. При ошибке запуска посмотрите `docker compose logs api db fake-arena`.
@@ -114,7 +116,47 @@ python -m uvicorn sweetsoft.api:app
 
 API по умолчанию доступен на `http://127.0.0.1:8000`. `GET /tools` показывает зарегистрированные исполнители. При локальном запуске доступны `series_summary` и `ab_compare`. `POST /runs` возвращает `201` со статусом `queued` и заголовком `Location`. По этому адресу можно опрашивать статус до завершения и получить `result`. Диспетчер очереди работает в процессе FastAPI, поэтому запускайте Uvicorn с одним worker.
 
-`GET /health` возвращает `200`, когда доступны таблицы прогонов и истории и применены актуальные ревизии Alembic. При недоступной БД или несовпадении ревизий возвращает `503 service_unavailable`. `SQLiteJobStore` и `PostgreSQLJobStore` реализуют `JobStore`. Оба записывают состояние, результат или ошибку и историю одной транзакцией. Для модульных тестов доступен `InMemoryJobStore`.
+`SQLiteJobStore` и `PostgreSQLJobStore` реализуют `JobStore`. Оба записывают состояние, результат или ошибку и историю одной транзакцией. Для модульных тестов доступен `InMemoryJobStore`.
+
+### Проверки состояния
+
+`GET /health/live` возвращает `200 {"status":"ok"}`, пока HTTP-приложение отвечает. Проверка не обращается к БД и AI Arena.
+
+`GET /health/ready` и прежний `GET /health` сверяют ревизии Alembic и читают таблицы `jobs`, `job_transitions` и `arena_matches`. При успехе ответ содержит `200 {"status":"ok","checks":{"db":"ok"}}`. При недоступной БД, отсутствии таблицы или неверной ревизии ответ содержит `503` и код `service_unavailable`. AI Arena нужна только для отдельных прогонов, поэтому ее отказ не меняет готовность сервиса.
+
+Для проверки используйте отдельное тестовое окружение Compose без активных заданий. Команды ниже останавливают только тестовую БД. Сравните идентификатор и время запуска API до и после проверки.
+
+```bash
+docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q api)"
+curl -i http://127.0.0.1:8000/health/live
+curl -i http://127.0.0.1:8000/health/ready
+docker compose stop db
+curl -i http://127.0.0.1:8000/health/live
+curl -i http://127.0.0.1:8000/health/ready
+docker compose up --wait --no-recreate db
+curl -i http://127.0.0.1:8000/health/live
+curl -i http://127.0.0.1:8000/health/ready
+docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q api)"
+```
+
+Для liveness ожидаются три ответа 200. Для readiness ожидаются 200, 503 и снова 200 без перезапуска API.
+
+### Перенос тестовой Job из SQLite в PostgreSQL
+
+После запуска Compose выполните из корня проекта в Bash.
+
+```bash
+job_id=$(docker compose exec -T api python -m sweetsoft.demo_transfer)
+curl -fsS "http://127.0.0.1:8000/runs/$job_id"
+```
+
+В PowerShell первая команда имеет вид `$job_id = docker compose exec -T api python -m sweetsoft.demo_transfer`, для HTTP-запроса используйте `curl.exe`.
+
+При запуске без Docker задайте `SWEETSOFT_DATABASE_URL` для тестовой PostgreSQL, примените миграции и запустите API по инструкции выше. В другом терминале с тем же адресом БД выполните `python -m sweetsoft.demo_transfer` и подставьте полученный UUID в `GET /runs/{id}`.
+
+Команда создает временную SQLite со схемой Alembic и синтетической завершенной Job `arena_sync` для бота 1234. Затем повторно открывает SQLite, читает Job по UUID и сохраняет ее вместе с историей в PostgreSQL. После сверки всех полей команда выводит UUID. Исходная временная база удаляется, запись в PostgreSQL остается. Каждый запуск создает новую тестовую Job без обращения к AI Arena.
+
+Ожидается HTTP 200 с тем же UUID, статусом `done`, значениями `fetched=0`, `new_matches=0` и историей `created → queued → running → done`. [Интеграционный тест](tests/test_postgresql_job_store.py) также проверяет, что повторный перенос того же UUID не перезаписывает данные.
 
 ## Запуск тестов
 

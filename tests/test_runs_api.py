@@ -129,15 +129,18 @@ async def wait_for_finished(client, contract, run_path):
 
 
 @pytest.mark.anyio
-async def test_health_after_migrating_empty_sqlite_returns_ready(database_path, contract):
+@pytest.mark.parametrize("path", ["/health", "/health/ready"])
+async def test_health_after_migrating_empty_sqlite_returns_ready(database_path, contract, path):
     assert not database_path.exists()
     async with api_client() as client:
-        unavailable = assert_response(contract, "/health", "get", await client.get("/health"), 503)
+        live = "/health/live"
+        assert assert_response(contract, live, "get", await client.get(live), 200) == {"status": "ok"}
+        unavailable = assert_response(contract, path, "get", await client.get(path), 503)
         assert unavailable["error"]["code"] == "service_unavailable"
         assert not database_path.exists()
 
         command.upgrade(Config("alembic.ini"), "head")
-        ready = assert_response(contract, "/health", "get", await client.get("/health"), 200)
+        ready = assert_response(contract, path, "get", await client.get(path), 200)
 
     assert ready == {"status": "ok", "checks": {"db": "ok"}}
 

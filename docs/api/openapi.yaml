@@ -423,28 +423,54 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
-  /health:
+  /health/live:
     get:
       tags: [service]
-      operationId: getHealth
-      summary: Состояние сервиса
-      description: Проверяет доступ к БД и соответствие её схемы актуальным ревизиям Alembic.
+      operationId: getLiveness
+      summary: Проверка работоспособности HTTP-приложения
+      description: Отвечает независимо от доступности БД и AI Arena.
       parameters:
         - $ref: '#/components/parameters/CorrelationId'
       responses:
         '200':
-          description: Сервис и БД работают
+          description: Приложение отвечает
           headers:
             X-Correlation-ID:
               $ref: '#/components/headers/CorrelationId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Health'
-              example:
-                status: ok
-                checks:
-                  db: ok
+                $ref: '#/components/schemas/Liveness'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /health/ready:
+    get:
+      tags: [service]
+      operationId: getReadiness
+      summary: Готовность принимать задания
+      description: Требует подключения к БД, актуальной ревизии Alembic и доступа к таблицам прогонов, истории и матчей.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Ready'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /health:
+    get:
+      tags: [service]
+      operationId: getHealth
+      summary: Состояние сервиса
+      description: Совместимый с прежними клиентами адрес проверки /health/ready.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Ready'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -516,6 +542,20 @@ components:
         example: /runs/5b1c8f0e-2d4a-4c1e-9f3a-7e2b6d0a1c11
 
   responses:
+    Ready:
+      description: Сервис и БД работают
+      headers:
+        X-Correlation-ID:
+          $ref: '#/components/headers/CorrelationId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Health'
+          example:
+            status: ok
+            checks:
+              db: ok
+
     RunNotFound:
       description: Job с таким id нет
       headers:
@@ -992,6 +1032,14 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ToolInfo'
+
+    Liveness:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok
 
     Health:
       type: object

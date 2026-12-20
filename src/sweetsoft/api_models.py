@@ -81,6 +81,9 @@ class HealthChecks(BaseModel):
     db: Literal["ok"]
 
 
-class Health(BaseModel):
+class Liveness(BaseModel):
     status: Literal["ok"]
+
+
+class Health(Liveness):
     checks: HealthChecks

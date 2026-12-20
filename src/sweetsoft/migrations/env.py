@@ -3,7 +3,7 @@ from sqlalchemy import create_engine, pool
 
 from sweetsoft.storage.settings import database_url
 
-url = database_url()
+url = context.config.attributes.get("database_url") or database_url()
 
 if context.is_offline_mode():
     context.configure(url=url, literal_binds=True)

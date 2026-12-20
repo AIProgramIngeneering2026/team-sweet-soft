@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from sweetsoft.adapters.arena import DEFAULT_BASE_URL, DEFAULT_DEADLINE, DEFAULT_TIMEOUT, ArenaAdapter
 from sweetsoft.api_errors import APIError, CORRELATION_ID_HEADER, install_error_handling, validation_details
-from sweetsoft.api_models import Error, Health, Run, RunList, ToolList
+from sweetsoft.api_models import Error, Health, Liveness, Run, RunList, ToolList
 from sweetsoft.core.dispatcher import Dispatcher, log_job_finished, recover_after_restart
 from sweetsoft.core.errors import InvalidTransition
 from sweetsoft.core.job import Job, JobState
@@ -334,7 +334,17 @@ def list_tools(request: Request) -> dict:
     ]}
 
 
+@app.get("/health/live", operation_id="getLiveness", tags=["service"],
+         response_model=Liveness, responses=api_responses(500))
+async def get_liveness() -> dict:
+    """Проверить, отвечает ли приложение, без обращения к БД и внешним сервисам."""
+    return {"status": "ok"}
+
+
+@app.get("/health/ready", operation_id="getReadiness", tags=["service"],
+         response_model=Health, responses=api_responses(500, 503))
 @app.get("/health", operation_id="getHealth", tags=["service"], response_model=Health, responses=api_responses(500, 503))
 def get_health(request: Request) -> dict:
+    """Проверить доступ к таблицам и актуальность миграций перед приемом Job."""
     request.app.state.job_store.check_health()
     return {"status": "ok", "checks": {"db": "ok"}}

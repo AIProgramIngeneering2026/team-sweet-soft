@@ -8,11 +8,14 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from health_client import request_health
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from sweetsoft.api import app
 from sweetsoft.core import IdempotencyKeyConflict, InvalidTransition, Job, JobState, ToolResult
+from sweetsoft.demo_transfer import create_demo_job, transfer_demo_job
 from sweetsoft.storage import PostgreSQLJobStore
 from sweetsoft.storage.settings import postgresql_url
 
@@ -45,6 +48,52 @@ def queued_job(store):
     job = Job.create("series_summary", {"bot_name": "Игрок"}, "create-id")
     store.add(job)
     return store.transition(job.id, JobState.QUEUED)
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_probes_recover_after_postgres_migrations(postgres_schema):
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            live = await client.get("/health/live")
+            assert live.status_code == 200
+            assert live.json() == {"status": "ok"}
+            unavailable = await client.get("/health/ready")
+            assert unavailable.status_code == 503
+            assert unavailable.json()["error"]["code"] == "service_unavailable"
+            command.upgrade(Config("alembic.ini"), "head")
+            ready = await client.get("/health/ready")
+            assert ready.status_code == 200
+            assert ready.json() == {"status": "ok", "checks": {"db": "ok"}}
+
+
+@pytest.mark.anyio
+async def test_sqlite_job_is_available_through_postgres_api(postgres_schema, tmp_path):
+    command.upgrade(Config("alembic.ini"), "head")
+    path = tmp_path / "demo.sqlite3"
+    original = create_demo_job(path)
+    with closing(PostgreSQLJobStore(postgres_schema)) as store:
+        with pytest.raises(KeyError):
+            store.get(original.id)
+    assert transfer_demo_job(path, original.id) == original
+    with pytest.raises(ValueError, match="уже есть"):
+        transfer_demo_job(path, original.id)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/runs/{original.id}")
+    assert response.status_code == 200
+    run = response.json()
+    assert run["id"] == original.id
+    assert run["status"] == "done"
+    assert run["params"] == {"bot_id": 1234}
+    assert run["result"]["data"] == {"fetched": 0, "new_matches": 0}
+    assert [event["to"] for event in run["history"]] == ["created", "queued", "running", "done"]
+    assert {event["correlation_id"] for event in run["history"]} == {original.correlation_id}
 
 
 def test_postgresql_migration_persistence_and_health(postgres_schema):

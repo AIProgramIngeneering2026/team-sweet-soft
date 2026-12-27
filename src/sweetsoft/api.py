@@ -12,6 +12,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from threading import BoundedSemaphore
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -22,7 +23,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from sweetsoft.adapters.arena import DEFAULT_BASE_URL, DEFAULT_DEADLINE, DEFAULT_TIMEOUT, ArenaAdapter
-from sweetsoft.analysis import AnalysisService, DEFAULT_ANALYSIS_TIMEOUT, ProposalNotFound
+from sweetsoft.analysis import (
+    AnalysisService,
+    DEFAULT_ANALYSIS_MAX_CONCURRENCY,
+    DEFAULT_ANALYSIS_TIMEOUT,
+    DecisionConflict,
+    normalize_proposal_id,
+)
 from sweetsoft.analysis_models import DecisionRequest, Proposal
 from sweetsoft.api_errors import APIError, CORRELATION_ID_HEADER, install_error_handling, validation_details
 from sweetsoft.api_models import Error, Health, Liveness, Run, RunList, ToolList
@@ -77,6 +84,13 @@ def analysis_timeout() -> float:
     return float(os.environ.get("SWEETSOFT_ANALYSIS_TIMEOUT", str(DEFAULT_ANALYSIS_TIMEOUT)))
 
 
+def analysis_max_concurrency() -> int:
+    value = int(os.environ.get("SWEETSOFT_ANALYSIS_MAX_CONCURRENCY", str(DEFAULT_ANALYSIS_MAX_CONCURRENCY)))
+    if value < 1:
+        raise ValueError("SWEETSOFT_ANALYSIS_MAX_CONCURRENCY должен быть не меньше 1")
+    return value
+
+
 async def run_worker(store: SQLJobStore, registry: Registry, wake: asyncio.Event, stop: asyncio.Event) -> None:
     dispatcher = Dispatcher(registry, store)
     recovered = False
@@ -112,6 +126,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.registry = registry
             app.state.analysis_tool = create_analysis_tool()
             app.state.analysis_timeout = analysis_timeout()
+            app.state.analysis_limiter = BoundedSemaphore(analysis_max_concurrency())
             app.state.wake_worker = wake
             worker = asyncio.create_task(run_worker(store, registry, wake, stop))
             try:
@@ -322,21 +337,12 @@ def normalized_run_id(run_id: str) -> str:
     return value
 
 
-def normalized_proposal_id(proposal_id: str) -> str:
-    try:
-        value = str(UUID(proposal_id))
-    except ValueError:
-        raise ProposalNotFound() from None
-    if value != proposal_id.lower():
-        raise ProposalNotFound()
-    return value
-
-
 def analysis_service(request: Request) -> AnalysisService:
     return AnalysisService(
         request.app.state.job_store,
         request.app.state.analysis_tool,
         timeout=request.app.state.analysis_timeout,
+        limiter=request.app.state.analysis_limiter,
     )
 
 
@@ -432,21 +438,21 @@ async def decide_run_analysis(request: Request) -> Proposal:
     request.state.job_id = run_id
     raw_proposal_id = request.path_params["proposal_id"]
     service = analysis_service(request)
-
-    def apply_decision() -> Proposal:
-        store = request.app.state.job_store
-        store.check_health()
-        try:
-            store.get(run_id)
-        except KeyError:
-            raise APIError.run_not_found() from None
-        proposal_id = normalized_proposal_id(raw_proposal_id)
-        request.state.proposal_id = proposal_id
-        return service.record_decision(
-            run_id, proposal_id, payload, correlation_id=request.state.correlation_id,
+    try:
+        proposal = await run_in_threadpool(
+            service.record_decision,
+            run_id,
+            raw_proposal_id,
+            payload,
+            correlation_id=request.state.correlation_id,
         )
-
-    return await run_in_threadpool(apply_decision)
+    except KeyError:
+        raise APIError.run_not_found() from None
+    except DecisionConflict:
+        request.state.proposal_id = normalize_proposal_id(raw_proposal_id)
+        raise
+    request.state.proposal_id = str(proposal.proposal_id)
+    return proposal
 
 
 @app.get("/tools", operation_id="listTools", tags=["tools"], response_model=ToolList, responses=api_responses(500))

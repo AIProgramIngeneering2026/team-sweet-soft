@@ -319,6 +319,7 @@ async def test_error_responses_before_calling_agent(migrated_db, contract, monke
         )["error"]["code"] == "unsupported_media_type"
         for bad_body in (
             {"choice": "accept", "comment": "   "},
+            {"choice": "accept", "comment": "Комментарий\x00с нулем"},
             {"choice": "approve", "comment": "Ок"},
             {"choice": "accept", "comment": "Ок", "decided_at": "2026-12-27T09:00:00Z"},
         ):
@@ -533,3 +534,97 @@ async def test_migration_from_previous_version_and_restart_compatibility(db_path
         assert "analysis_decisions" not in tables
     with closing(SQLiteJobStore(db_path)) as store:
         assert api.run_payload(store.get(old_job.id)) == before_migration
+
+
+@pytest.mark.anyio
+async def test_decide_run_analysis_checks_db_and_job_once(migrated_db, contract, monkeypatch):
+    async def idle_worker(store, registry, wake, stop):
+        await stop.wait()
+
+    monkeypatch.setattr(api, "run_worker", idle_worker)
+    job = add_arena_job(migrated_db, state=JobState.DONE, result_data={"fetched": 3, "new_matches": 1})
+
+    async with api_client() as client:
+        proposal = assert_response(
+            contract, "/runs/{run_id}/analysis", "post", await client.post(f"/runs/{job.id}/analysis"), 200
+        )
+
+        store = api.app.state.job_store
+        health_calls = 0
+        get_calls = 0
+        orig_check_health = store.check_health
+        orig_get = store.get
+
+        def counted_check_health():
+            nonlocal health_calls
+            health_calls += 1
+            return orig_check_health()
+
+        def counted_get(job_id: str):
+            nonlocal get_calls
+            get_calls += 1
+            return orig_get(job_id)
+
+        monkeypatch.setattr(store, "check_health", counted_check_health)
+        monkeypatch.setattr(store, "get", counted_get)
+
+        decided = assert_response(
+            contract,
+            "/runs/{run_id}/analysis/{proposal_id}/decision",
+            "post",
+            await client.post(
+                f"/runs/{job.id}/analysis/{proposal['proposal_id']}/decision",
+                json={"choice": "accept", "comment": "Проверено"},
+            ),
+            200,
+        )
+        assert decided["status"] == "decided"
+        assert health_calls == 1
+        assert get_calls == 1
+
+
+@pytest.mark.anyio
+async def test_api_analysis_concurrency_limit_with_uncancellable_tool(migrated_db, contract, monkeypatch):
+    monkeypatch.setenv("SWEETSOFT_ANALYSIS_MAX_CONCURRENCY", "1")
+    monkeypatch.setenv("SWEETSOFT_ANALYSIS_TIMEOUT", "0.05")
+    job_a = add_arena_job(migrated_db, state=JobState.DONE, result_data={"fetched": 2, "new_matches": 1})
+    job_b = add_arena_job(migrated_db, state=JobState.DONE, result_data={"fetched": 2, "new_matches": 0})
+    release = threading.Event()
+    entered = threading.Event()
+    calls = 0
+
+    class StuckTool:
+        name = "stuck"
+        description = "Игнорирует is_cancelled()"
+
+        def validate(self, params):
+            return []
+
+        def run(self, params, context):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            release.wait(timeout=5.0)
+            return ToolResult(status="done", data={})
+
+    async with api_client() as client:
+        api.app.state.analysis_tool = StuckTool()
+        try:
+            first = await client.post(f"/runs/{job_a.id}/analysis")
+            assert assert_response(contract, "/runs/{run_id}/analysis", "post", first, 504)["error"]["code"] == "analysis_timeout"
+            assert entered.wait(timeout=1.0)
+            assert calls == 1
+
+            # Слот занят зависшим потоком -> второй запрос не запускает Tool и возвращает 504.
+            second = await client.post(f"/runs/{job_b.id}/analysis")
+            assert assert_response(contract, "/runs/{run_id}/analysis", "post", second, 504)["error"]["code"] == "analysis_timeout"
+            assert calls == 1
+        finally:
+            release.set()
+
+        api.app.state.analysis_timeout = 1.0
+        api.app.state.analysis_tool = MockArenaAnalysisTool()
+        recovered = assert_response(
+            contract, "/runs/{run_id}/analysis", "post", await client.post(f"/runs/{job_b.id}/analysis"), 200
+        )
+        assert recovered["recommendation"]["action"] == "check_selection"

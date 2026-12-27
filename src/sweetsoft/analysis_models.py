@@ -62,6 +62,13 @@ class DecisionRequest(_ClosedModel):
     choice: Literal["accept", "reject"]
     comment: NonBlank
 
+    @field_validator("comment")
+    @classmethod
+    def reject_null_byte(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Комментарий не может содержать нулевой символ")
+        return value
+
 
 class Decision(DecisionRequest):
     decided_at: AwareDatetime

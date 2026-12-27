@@ -5,9 +5,11 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import time
 from dataclasses import dataclass
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Thread
 from typing import Any, TYPE_CHECKING
+from uuid import UUID
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from sweetsoft.storage.sql import SQLJobStore
 
 DEFAULT_ANALYSIS_TIMEOUT = 5.0
+DEFAULT_ANALYSIS_MAX_CONCURRENCY = 4
 ALLOWED_ANALYSIS_TOOL = "arena_sync"
 ALLOWED_ANALYSIS_STATES = frozenset({JobState.DONE, JobState.FAILED})
 
@@ -173,6 +176,17 @@ def validate_recommendation(
     return recommendation
 
 
+def normalize_proposal_id(proposal_id: str) -> str:
+    """Проверить канонический формат UUID предложения."""
+    try:
+        value = str(UUID(proposal_id))
+    except ValueError:
+        raise ProposalNotFound() from None
+    if value != proposal_id.lower():
+        raise ProposalNotFound()
+    return value
+
+
 def run_analysis_tool(
     tool: Tool,
     snapshot: dict[str, Any],
@@ -180,10 +194,21 @@ def run_analysis_tool(
     job_id: str,
     correlation_id: str,
     timeout: float,
+    limiter: BoundedSemaphore | None = None,
 ) -> ToolResult:
-    """Вызвать Tool анализа с ограничением времени и изолированной копией входа."""
+    """Вызвать Tool анализа с ограничением времени, конкурентности и изолированной копией входа."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout анализа должен быть конечным числом больше 0")
+
+    deadline = time.monotonic() + timeout
+    if limiter is not None and not limiter.acquire(timeout=timeout):
+        raise AnalysisTimeout()
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if limiter is not None:
+            limiter.release()
+        raise AnalysisTimeout()
 
     cancelled = Event()
     finished = Event()
@@ -208,10 +233,18 @@ def run_analysis_tool(
             outcome["error"] = InvalidRecommendation(reason="tool_error")
         finally:
             finished.set()
+            if limiter is not None:
+                limiter.release()
 
     worker = Thread(target=invoke, daemon=True)
-    worker.start()
-    if not finished.wait(timeout=timeout):
+    try:
+        worker.start()
+    except Exception:
+        if limiter is not None:
+            limiter.release()
+        raise
+
+    if not finished.wait(timeout=remaining):
         cancelled.set()
         raise AnalysisTimeout()
 
@@ -223,12 +256,20 @@ def run_analysis_tool(
 class AnalysisService:
     """Оркестрация анализа завершенного прогона и фиксации решения оператора."""
 
-    def __init__(self, store: SQLJobStore, tool: Tool, *, timeout: float = DEFAULT_ANALYSIS_TIMEOUT) -> None:
+    def __init__(
+        self,
+        store: SQLJobStore,
+        tool: Tool,
+        *,
+        timeout: float = DEFAULT_ANALYSIS_TIMEOUT,
+        limiter: BoundedSemaphore | None = None,
+    ) -> None:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout анализа должен быть конечным числом больше 0")
         self._store = store
         self._tool = tool
         self._timeout = timeout
+        self._limiter = limiter
 
     def analyze_run(self, run_id: str, *, correlation_id: str) -> Proposal:
         self._store.check_health()
@@ -260,6 +301,7 @@ class AnalysisService:
                 job_id=job.id,
                 correlation_id=correlation_id,
                 timeout=self._timeout,
+                limiter=self._limiter,
             )
             recommendation = validate_recommendation(raw_result, analysis_input, snapshot)
         except AnalysisError as exc:
@@ -303,15 +345,16 @@ class AnalysisService:
     ) -> ResolvedProposal:
         self._store.check_health()
         self._store.get(run_id)
+        normalized_pid = normalize_proposal_id(proposal_id)
         try:
-            created, proposal = self._store.save_decision(run_id, proposal_id, decision_request)
+            created, proposal = self._store.save_decision(run_id, normalized_pid, decision_request)
         except DecisionConflict:
             log_event(
                 logging.WARNING,
                 "analysis_decision_conflict",
                 correlation_id=correlation_id,
                 job_id=run_id,
-                proposal_id=proposal_id,
+                proposal_id=normalized_pid,
                 error_code="decision_conflict",
             )
             raise

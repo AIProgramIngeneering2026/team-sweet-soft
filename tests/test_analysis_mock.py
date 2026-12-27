@@ -298,3 +298,58 @@ def test_run_analysis_tool_maps_tool_errors_and_validation_failures():
             RejectingValidateTool(), snapshot, job_id="job-1", correlation_id="corr-1", timeout=1.0,
         )
     assert exc_info.value.reason == "tool_validation_failed"
+
+
+def test_run_analysis_tool_bounds_concurrency_when_tool_ignores_cancellation():
+    release = threading.Event()
+    started_lock = threading.Lock()
+    started = 0
+    both_started = threading.Event()
+
+    class UncancellableTool:
+        name = "uncancellable"
+        description = "Игнорирует is_cancelled() и блокируется до внешнего сигнала"
+
+        def validate(self, params: dict[str, Any]) -> list[ParamError]:
+            return []
+
+        def run(self, params: dict[str, Any], context: Any) -> ToolResult:
+            nonlocal started
+            with started_lock:
+                started += 1
+                if started == 2:
+                    both_started.set()
+            # Намеренно не проверяет context.is_cancelled().
+            release.wait(timeout=5.0)
+            return ToolResult(status="done", data={})
+
+    limiter = threading.BoundedSemaphore(2)
+    snapshot = {"status": "done", "fetched": 2, "new_matches": 1}
+
+    try:
+        for idx in range(2):
+            with pytest.raises(AnalysisTimeout):
+                run_analysis_tool(
+                    UncancellableTool(), snapshot, job_id=f"job-{idx}",
+                    correlation_id=f"corr-{idx}", timeout=0.05, limiter=limiter,
+                )
+        assert both_started.wait(timeout=1.0)
+        assert started == 2
+
+        # Лимит 2 исчерпан: третий вызов не запускает новый поток и падает по таймауту.
+        with pytest.raises(AnalysisTimeout):
+            run_analysis_tool(
+                UncancellableTool(), snapshot, job_id="job-3",
+                correlation_id="corr-3", timeout=0.05, limiter=limiter,
+            )
+        assert started == 2
+    finally:
+        release.set()
+
+    # После завершения зависших потоков слоты освобождаются и нормальный вызов проходит.
+    result = run_analysis_tool(
+        MockArenaAnalysisTool(), snapshot, job_id="job-4",
+        correlation_id="corr-4", timeout=1.0, limiter=limiter,
+    )
+    assert result.status == "done"
+    assert result.data["action"] == "review_matches"

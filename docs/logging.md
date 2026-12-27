@@ -4,11 +4,15 @@
 
 | Событие | Дополнительные поля |
 | --- | --- |
-| `http_response` | Серверный `correlation_id` HTTP-запроса, `client_correlation_id` (допустимое значение входного заголовка или `null`), `job_id` (если определён), `method`, шаблон `route`, `http_status`, `error_code` |
+| `http_response` | Серверный `correlation_id` HTTP-запроса, `client_correlation_id` (допустимое значение входного заголовка или `null`), `job_id` (если определён), `proposal_id` (если определён для запросов анализа/решения), `method`, шаблон `route`, `http_status`, `error_code` |
 | `job_started` | `correlation_id` запроса создания, `job_id`, `tool`, `status=running` |
 | `job_finished` | Те же идентификаторы, `tool`, конечный `status`, `error_code` при отказе |
 | `job_outcome_discarded` | Идентификаторы и сохранённый статус, когда результат Tool не удалось принять после отмены Job |
 | `arena_attempt_started` / `arena_attempt_finished` | Те же идентификаторы, `tool=arena_sync`, `attempt` в пределах запроса страницы, `outcome` завершённой попытки и `http_status` при наличии HTTP-ответа |
+| `analysis_proposal_created` / `analysis_proposal_returned` | `correlation_id` запроса анализа, `job_id`, `proposal_id`, `action`, `replayed` (`false` при создании, `true` при повторе) |
+| `analysis_rejected` | `correlation_id` запроса анализа, `job_id`, `error_code`, `reason` |
+| `analysis_decision_saved` | `correlation_id` запроса решения, `job_id`, `proposal_id`, `choice`, `replayed` |
+| `analysis_decision_conflict` | `correlation_id` запроса решения, `job_id`, `proposal_id`, `error_code=decision_conflict` |
 
 API генерирует новый UUID для каждого HTTP-запроса и возвращает его в `X-Correlation-ID` ответа. Если во входном заголовке передан допустимый клиентский ID, он сохраняется в `client_correlation_id` события `http_response` и может повторяться. Входное значение должно быть техническим идентификатором без секретов. При отсутствующем или недопустимом значении поле равно `null`. Для связывания запроса чтения с созданием и выполнением используется `job_id`. При вызове AI Arena передаётся серверный `X-Correlation-ID` запроса создания.
 

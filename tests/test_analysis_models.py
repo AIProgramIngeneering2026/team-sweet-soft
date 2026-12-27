@@ -33,11 +33,41 @@ def test_contract_examples():
     assert saved.comment == request["comment"]
 
 
-@pytest.mark.parametrize("extra", [{"token": "secret"}, {"new_matches": True}, {"fetched": -1}])
+@pytest.mark.parametrize("extra", [
+    {"token": "secret"}, {"new_matches": True}, {"fetched": -1}, {"new_matches": 5},
+])
 def test_input_rejects_unexpected_or_invalid_fields(extra):
     params = {"status": "done", "fetched": 2, "new_matches": 1}
     with pytest.raises(ValidationError):
         TypeAdapter(AnalysisInput).validate_python({**params, **extra})
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_all_fetched_matches_can_be_new(count):
+    params = {"status": "done", "fetched": count, "new_matches": count}
+    assert TypeAdapter(AnalysisInput).validate_python(params).new_matches == count
+
+
+@pytest.mark.parametrize("code", ["invalid_source_run", "no_valid_replays"])
+def test_sync_rejects_errors_from_other_tools(code):
+    with pytest.raises(ValidationError):
+        TypeAdapter(AnalysisInput).validate_python({"status": "failed", "error_code": code})
+
+
+@pytest.mark.parametrize("confidence", [0, 1, 1.0])
+def test_confidence_bounds(confidence):
+    advice = Recommendation(action="review_matches", reason="Проверить матчи",
+                            evidence=[{"field": "new_matches", "value": 2}],
+                            confidence=confidence)
+    assert advice.confidence == confidence
+
+
+@pytest.mark.parametrize("second", [2, 3])
+def test_duplicate_evidence_field(second):
+    facts = [{"field": "new_matches", "value": n} for n in (2, second)]
+    with pytest.raises(ValidationError, match="только один раз"):
+        Recommendation(action="review_matches", reason="Проверить матчи",
+                       evidence=facts, confidence=1)
 
 
 @pytest.mark.parametrize("change", [
@@ -46,6 +76,7 @@ def test_input_rejects_unexpected_or_invalid_fields(extra):
     {"evidence": [{"field": "token", "value": "secret"}]},
     {"confidence": -0.1}, {"confidence": 1.1}, {"confidence": True},
     {"confidence": "1"}, {"confidence": float("nan")},
+    {"confidence": float("inf")}, {"confidence": float("-inf")},
 ])
 def test_invalid_recommendation(change):
     data = dict(action="check_selection", reason="Проверить выборку",

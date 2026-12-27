@@ -3,9 +3,10 @@
 from typing import Annotated, Literal, Union
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
-
-from sweetsoft.api_models import JobErrorCode
+from pydantic import (
+    AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints,
+    field_validator, model_validator,
+)
 
 Count = Annotated[int, Field(strict=True, ge=0)]
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -21,10 +22,16 @@ class SyncSuccess(_ClosedModel):
     fetched: Count
     new_matches: Count
 
+    @model_validator(mode="after")
+    def check_counts(self) -> "SyncSuccess":
+        if self.new_matches > self.fetched:
+            raise ValueError("Число новых матчей превышает число полученных")
+        return self
+
 
 class SyncFailure(_ClosedModel):
     status: Literal["failed"]
-    error_code: JobErrorCode
+    error_code: Literal["external_unavailable", "external_bad_response", "internal_error"]
 
 
 AnalysisInput = Annotated[Union[SyncSuccess, SyncFailure], Field(discriminator="status")]
@@ -42,6 +49,13 @@ class Recommendation(_ClosedModel):
     reason: NonBlank
     evidence: list[Evidence] = Field(min_length=1)
     confidence: float = Field(strict=True, ge=0, le=1, allow_inf_nan=False)
+
+    @field_validator("evidence")
+    @classmethod
+    def unique_fields(cls, facts: list[Evidence]) -> list[Evidence]:
+        if len({fact.field for fact in facts}) != len(facts):
+            raise ValueError("Каждое поле в evidence можно указать только один раз")
+        return facts
 
 
 class DecisionRequest(_ClosedModel):

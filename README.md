@@ -39,6 +39,9 @@ API:
 | `GET /runs/{id}` | статус, результат и история переходов |
 | `GET /runs` | список прогонов |
 | `POST /runs/{id}/cancel` | отменить прогон |
+| `POST /runs/{id}/analysis` | запросить анализ завершённого `arena_sync` (mock-агент) |
+| `GET /runs/{id}/analysis` | получить предложение и решение оператора |
+| `POST /runs/{id}/analysis/{proposal_id}/decision` | принять или отклонить предложение с комментарием |
 | `GET /tools` | список доступных исполнителей |
 | `GET /health/live` | отвечает ли HTTP-приложение (liveness) |
 | `GET /health/ready` | готово ли приложение принимать Job (readiness) |
@@ -157,6 +160,39 @@ curl -fsS "http://127.0.0.1:8000/runs/$job_id"
 Команда создает временную SQLite со схемой Alembic и синтетической завершенной Job `arena_sync` для бота 1234. Затем повторно открывает SQLite, читает Job по UUID и сохраняет ее вместе с историей в PostgreSQL. После сверки всех полей команда выводит UUID. Исходная временная база удаляется, запись в PostgreSQL остается. Каждый запуск создает новую тестовую Job без обращения к AI Arena.
 
 Ожидается HTTP 200 с тем же UUID, статусом `done`, значениями `fetched=0`, `new_matches=0` и историей `created → queued → running → done`. [Интеграционный тест](tests/test_postgresql_job_store.py) также проверяет, что повторный перенос того же UUID не перезаписывает данные.
+
+### Анализ завершённых прогонов `arena_sync` (Практика 8)
+
+План и контракт описаны в [docs/p8-plan.md](docs/p8-plan.md) и [docs/p8-contract.md](docs/p8-contract.md). Mock-агент (`MockArenaAnalysisTool`) работает локально без LLM, внешних API и ключей. Настройки таймаута и конкурентности задаются через `SWEETSOFT_ANALYSIS_TIMEOUT` и `SWEETSOFT_ANALYSIS_MAX_CONCURRENCY` (примеры в [`.env.example`](.env.example)).
+
+Запустите сервис из чистого клона (`docker compose up --build --wait` или локально через `alembic upgrade head` и `uvicorn sweetsoft.api:app`), создайте тестовый завершённый прогон (например, через `python -m sweetsoft.demo_transfer` или `POST /runs`) и выполните демонстрацию через HTTP:
+
+```bash
+# 1. Создать завершённый тестовый Job без обращения к AI Arena (при PostgreSQL в Compose)
+run_id=$(docker compose exec -T api python -m sweetsoft.demo_transfer)
+
+# 2. Запросить анализ (возвращает предложение со статусом pending_operator)
+curl -fsS -X POST "http://127.0.0.1:8000/runs/$run_id/analysis"
+
+# 3. Прочитать предложение (обычный GET анализ не запускает)
+curl -fsS "http://127.0.0.1:8000/runs/$run_id/analysis"
+
+# 4. Подставьте proposal_id из шага 2 и зафиксируйте решение оператора
+proposal_id="<proposal_id>"
+curl -fsS -X POST "http://127.0.0.1:8000/runs/$run_id/analysis/$proposal_id/decision" \
+  -H "Content-Type: application/json" \
+  -d '{"choice":"accept","comment":"Сверю выборку матчей вручную"}'
+```
+
+Принятие фиксирует только согласие оператора. Исходный `GET /runs/$run_id` не меняется, повторный запуск `arena_sync` не выполняется.
+
+В журнале (`docker compose logs api`) запрос анализа и решение оператора имеют разные `correlation_id`, но общие `job_id` и `proposal_id` (события `analysis_proposal_created`, `analysis_proposal_returned`, `analysis_decision_saved`, при отказе — `analysis_rejected` с полем `reason`, при конфликте — `analysis_decision_conflict`). Секреты и текст комментария оператора в журнал не пишутся.
+
+Для запуска только тестов практики 8:
+
+```bash
+python -m pytest tests/test_analysis_models.py tests/test_analysis_mock.py tests/test_analysis_api.py
+```
 
 ## Запуск тестов
 

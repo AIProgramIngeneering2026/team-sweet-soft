@@ -8,11 +8,21 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID, uuid4
 
 from alembic.migration import MigrationContext
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine, RowMapping
 
+from sweetsoft.analysis import DecisionConflict, ProposalNotFound
+from sweetsoft.analysis_models import (
+    Decision,
+    DecisionRequest,
+    PendingProposal,
+    Proposal,
+    Recommendation,
+    ResolvedProposal,
+)
 from sweetsoft.core.errors import IdempotencyKeyConflict
 from sweetsoft.core.job import Job, JobState, Transition
 from sweetsoft.core.store import Job as StoredJob
@@ -55,6 +65,117 @@ class SQLJobStore:
             connection.execute(text("SELECT 1 FROM jobs LIMIT 1")).first()
             connection.execute(text("SELECT 1 FROM job_transitions LIMIT 1")).first()
             connection.execute(text("SELECT 1 FROM arena_matches LIMIT 1")).first()
+            connection.execute(text("SELECT 1 FROM analysis_proposals LIMIT 1")).first()
+            connection.execute(text("SELECT 1 FROM analysis_decisions LIMIT 1")).first()
+
+    def get_proposal_by_run(self, run_id: str) -> Proposal | None:
+        """Прочитать предложение анализа и решение оператора для Job без вызова Tool."""
+        with self._transaction() as connection:
+            row = connection.execute(
+                text("""SELECT p.proposal_id, p.run_id, p.recommendation, p.created_at,
+                               d.choice, d.comment, d.decided_at
+                        FROM analysis_proposals p
+                        LEFT JOIN analysis_decisions d ON d.proposal_id = p.proposal_id
+                        WHERE p.run_id = :run_id"""),
+                {"run_id": run_id},
+            ).mappings().first()
+            if row is None:
+                return None
+            return _decode_proposal(row)
+
+    def save_proposal(
+        self,
+        run_id: str,
+        recommendation: Recommendation,
+        *,
+        proposal_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> tuple[bool, Proposal]:
+        """Сохранить предложение для Job или вернуть победившую запись при гонке."""
+        pid = proposal_id or str(uuid4())
+        ts = _utc_timestamp(created_at)
+        with self._transaction(write=True) as connection:
+            inserted = connection.execute(
+                text("""INSERT INTO analysis_proposals
+                        (proposal_id, run_id, recommendation, created_at)
+                        VALUES (:proposal_id, :run_id, :recommendation, :created_at)
+                        ON CONFLICT (run_id) DO NOTHING"""),
+                {
+                    "proposal_id": pid,
+                    "run_id": run_id,
+                    "recommendation": json.dumps(recommendation.model_dump(mode="json"), ensure_ascii=False),
+                    "created_at": ts.isoformat(timespec="microseconds"),
+                },
+            )
+            if inserted.rowcount == 1:
+                return True, PendingProposal(
+                    run_id=UUID(run_id),
+                    proposal_id=UUID(pid),
+                    created_at=ts,
+                    status="pending_operator",
+                    recommendation=recommendation,
+                    decision=None,
+                )
+
+        existing = self.get_proposal_by_run(run_id)
+        if existing is None:
+            raise RuntimeError(f"Предложение для Job {run_id} не найдено после конфликта вставки")
+        return False, existing
+
+    def save_decision(
+        self,
+        run_id: str,
+        proposal_id: str,
+        decision_request: DecisionRequest,
+        *,
+        decided_at: datetime | None = None,
+    ) -> tuple[bool, ResolvedProposal]:
+        """Сохранить первое решение оператора или вернуть его при идентичном повторе."""
+        ts = _utc_timestamp(decided_at)
+        with self._transaction(write=True) as connection:
+            proposal_row = connection.execute(
+                text("""SELECT proposal_id, run_id, recommendation, created_at
+                        FROM analysis_proposals
+                        WHERE proposal_id = :proposal_id AND run_id = :run_id"""),
+                {"proposal_id": proposal_id, "run_id": run_id},
+            ).mappings().first()
+            if proposal_row is None:
+                raise ProposalNotFound()
+
+            inserted = connection.execute(
+                text("""INSERT INTO analysis_decisions (proposal_id, choice, comment, decided_at)
+                        VALUES (:proposal_id, :choice, :comment, :decided_at)
+                        ON CONFLICT (proposal_id) DO NOTHING"""),
+                {
+                    "proposal_id": proposal_id,
+                    "choice": decision_request.choice,
+                    "comment": decision_request.comment,
+                    "decided_at": ts.isoformat(timespec="microseconds"),
+                },
+            )
+            if inserted.rowcount == 1:
+                return True, ResolvedProposal(
+                    run_id=UUID(proposal_row["run_id"]),
+                    proposal_id=UUID(proposal_row["proposal_id"]),
+                    created_at=datetime.fromisoformat(proposal_row["created_at"]),
+                    status="decided",
+                    recommendation=Recommendation.model_validate(json.loads(proposal_row["recommendation"])),
+                    decision=Decision(
+                        choice=decision_request.choice,
+                        comment=decision_request.comment,
+                        decided_at=ts,
+                    ),
+                )
+
+        existing = self.get_proposal_by_run(run_id)
+        if not isinstance(existing, ResolvedProposal) or str(existing.proposal_id) != proposal_id:
+            raise ProposalNotFound()
+        if (
+            existing.decision.choice == decision_request.choice
+            and existing.decision.comment == decision_request.comment
+        ):
+            return False, existing
+        raise DecisionConflict()
 
     def save_arena_matches(self, matches: Sequence[dict[str, Any]]) -> int:
         # Одновременные синхронизации захватывают уникальные ключи в одном порядке.
@@ -311,4 +432,37 @@ def _decode_result(value: str | None) -> ToolResult | None:
         data=result["data"],
         skipped=[SkippedItem(**item) for item in result["skipped"]],
         warnings=result["warnings"],
+    )
+
+
+def _utc_timestamp(value: datetime | None = None) -> datetime:
+    ts = value or datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _decode_proposal(row: RowMapping) -> Proposal:
+    recommendation = Recommendation.model_validate(json.loads(row["recommendation"]))
+    created_at = datetime.fromisoformat(row["created_at"])
+    if row["choice"] is None:
+        return PendingProposal(
+            run_id=UUID(row["run_id"]),
+            proposal_id=UUID(row["proposal_id"]),
+            created_at=created_at,
+            status="pending_operator",
+            recommendation=recommendation,
+            decision=None,
+        )
+    return ResolvedProposal(
+        run_id=UUID(row["run_id"]),
+        proposal_id=UUID(row["proposal_id"]),
+        created_at=created_at,
+        status="decided",
+        recommendation=recommendation,
+        decision=Decision(
+            choice=row["choice"],
+            comment=row["comment"],
+            decided_at=datetime.fromisoformat(row["decided_at"]),
+        ),
     )

@@ -87,7 +87,8 @@ def test_invalid_recommendation(change):
 
 
 @pytest.mark.parametrize("change", [
-    {"comment": " \t"}, {"choice": "approve"}, {"decided_at": "2026-12-27T09:00:00Z"},
+    {"comment": " \t"}, {"comment": "Текст\x00с нулем"},
+    {"choice": "approve"}, {"decided_at": "2026-12-27T09:00:00Z"},
 ])
 def test_invalid_decision_request(change):
     with pytest.raises(ValidationError):

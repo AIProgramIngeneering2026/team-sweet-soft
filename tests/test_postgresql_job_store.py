@@ -13,6 +13,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from sweetsoft.analysis import DecisionConflict
+from sweetsoft.analysis_models import DecisionRequest, Recommendation
 from sweetsoft.api import app
 from sweetsoft.core import IdempotencyKeyConflict, InvalidTransition, Job, JobState, ToolResult
 from sweetsoft.demo_transfer import create_demo_job, transfer_demo_job
@@ -212,3 +214,53 @@ def test_postgresql_concurrent_create_with_key(postgres_schema, same_hash):
             assert isinstance(repeated, IdempotencyKeyConflict)
             assert repeated.code == "idempotency_key_conflict"
             assert repeated.job_id == stored.id
+
+
+def test_postgresql_concurrent_analysis_proposal_and_decisions(postgres_schema):
+    command.upgrade(Config("alembic.ini"), "head")
+    with closing(PostgreSQLJobStore(postgres_schema)) as store:
+        job = Job.create("arena_sync", {"bot_id": 1}, "create-id")
+        job.enqueue("create-id")
+        job.start("create-id")
+        job.complete(ToolResult("done", {"fetched": 5, "new_matches": 2}), "create-id")
+        store.add(job)
+
+        recommendation = Recommendation(
+            action="review_matches",
+            reason="Проверьте новые матчи.",
+            evidence=[{"field": "new_matches", "value": 2}],
+            confidence=1,
+        )
+        barrier = Barrier(2, timeout=5)
+
+        def save_proposal(_):
+            barrier.wait()
+            return store.save_proposal(job.id, recommendation)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            outcomes = list(workers.map(save_proposal, range(2)))
+
+        assert sorted(flag for flag, _ in outcomes) == [False, True]
+        assert outcomes[0][1] == outcomes[1][1]
+        proposal = outcomes[0][1]
+
+        def save_decision(choice):
+            barrier.wait()
+            try:
+                return store.save_decision(
+                    job.id,
+                    str(proposal.proposal_id),
+                    DecisionRequest(choice=choice, comment=f"Выбор {choice}"),
+                )
+            except DecisionConflict as exc:
+                return exc
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            decision_outcomes = list(workers.map(save_decision, ("accept", "reject")))
+
+        winners = [item for item in decision_outcomes if isinstance(item, tuple)]
+        conflicts = [item for item in decision_outcomes if isinstance(item, DecisionConflict)]
+        assert len(winners) == 1
+        assert len(conflicts) == 1
+        assert winners[0][0] is True
+        assert store.get_proposal_by_run(job.id) == winners[0][1]

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
 
+from sweetsoft.analysis import AnalysisError
 from sweetsoft.core.errors import IdempotencyKeyConflict, InvalidTransition, UnknownTool
 from sweetsoft.core.tool import ParamError
 from sweetsoft.storage.sql import SchemaVersionMismatch
@@ -61,10 +62,15 @@ def install_error_handling(app: FastAPI) -> None:
         except Exception as exc:
             response = await error_response(request, exc)
         response.headers[CORRELATION_ID_HEADER] = correlation_id
+        extra = {}
+        proposal_id = getattr(request.state, "proposal_id", None)
+        if proposal_id is not None:
+            extra["proposal_id"] = proposal_id
         log_event(logging.INFO, "http_response",
                   correlation_id=correlation_id,
                   client_correlation_id=client_correlation_id,
                   job_id=getattr(request.state, "job_id", None),
+                  **extra,
                   method=request.method if request.method in HTTP_METHODS else "OTHER",
                   route=getattr(request.scope.get("route"), "path", None),
                   http_status=response.status_code,
@@ -81,6 +87,8 @@ async def error_response(request: Request, exc: Exception) -> Response:
         error = validation_details(exc.errors())
     elif isinstance(exc, APIError):
         error = exc
+    elif isinstance(exc, AnalysisError):
+        error = APIError(exc.status, exc.code, exc.message)
     elif isinstance(exc, (IdempotencyKeyConflict, InvalidTransition, UnknownTool)):
         error = APIError(422 if isinstance(exc, UnknownTool) else 409, exc.code, exc.message)
     elif isinstance(exc, HTTPException):

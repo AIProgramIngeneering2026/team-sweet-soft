@@ -17,6 +17,8 @@ ErrorCode = Literal[
     "invalid_params", "unknown_tool", "payload_too_large", "unsupported_media_type",
     "idempotency_key_conflict", "invalid_transition", "run_not_found", "route_not_found",
     "method_not_allowed", "http_error", "internal_error", "service_unavailable",
+    "proposal_not_found", "analysis_unavailable", "invalid_analysis_input",
+    "decision_conflict", "invalid_recommendation", "analysis_timeout",
 ]
 
 

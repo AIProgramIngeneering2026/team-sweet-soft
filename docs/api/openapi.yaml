@@ -23,17 +23,23 @@ info:
     | HTTP | `code` | Когда |
     | --- | --- | --- |
     | 404 | `run_not_found` | Job с таким id нет |
+    | 404 | `proposal_not_found` | У Job нет предложения или id предложения принадлежит другому Job |
     | 404 | `route_not_found` | Запрошенного маршрута нет |
     | 405 | `method_not_allowed` | Маршрут не поддерживает этот HTTP-метод |
     | Исходный 4xx или 5xx | `http_error` | Стандартное HTTP-исключение без отдельного кода API. Служебные заголовки, например `WWW-Authenticate` и `Retry-After`, сохраняются |
     | 409 | `invalid_transition` | Переход запрещен жизненным циклом Job, например отмена завершенного Job |
     | 409 | `idempotency_key_conflict` | `Idempotency-Key` уже привязан к запросу с другим телом |
+    | 409 | `analysis_unavailable` | Для запроса анализа не подходит состояние или тип Job |
+    | 409 | `invalid_analysis_input` | Данные завершенного `arena_sync` не проходят проверку входа анализа |
+    | 409 | `decision_conflict` | Попытка изменить выбор или комментарий после записи решения |
     | 413 | `payload_too_large` | Тело запроса больше 100 МБ |
     | 415 | `unsupported_media_type` | Отсутствует `Content-Type: application/json` или указан другой тип |
     | 422 | `invalid_params` | Тело, query или заголовок не прошли проверку, список полей в `details` |
     | 422 | `unknown_tool` | Tool с таким именем нет в Registry |
     | 500 | `internal_error` | Непредвиденная ошибка сервиса, подробности только в логе |
+    | 502 | `invalid_recommendation` | Агент вернул недопустимый ответ |
     | 503 | `service_unavailable` | Недоступна БД |
+    | 504 | `analysis_timeout` | Истекло время ожидания ответа агента |
 
     **Correlation ID.** Сервис создает новый UUID для каждого HTTP-запроса, включая запросы
     с одинаковым входным `X-Correlation-ID`. Серверный ID возвращается в заголовке ответа,
@@ -394,6 +400,165 @@ paths:
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
 
+  /runs/{run_id}/analysis:
+    post:
+      tags: [runs]
+      operationId: analyzeRun
+      summary: Запросить рекомендацию по завершенному прогону arena_sync
+      description: |
+        Создает предложение агента для завершенного прогона `arena_sync` (`done` или `failed`)
+        или возвращает уже сохраненное без повторного вызова Tool. Контракт: `docs/p8-contract.md`.
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Сохраненное предложение (новое или ранее созданное)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proposal'
+        '404':
+          $ref: '#/components/responses/RunNotFound'
+        '409':
+          description: Прогон не подходит для анализа (`analysis_unavailable` или `invalid_analysis_input`)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          description: Агент вернул недопустимую рекомендацию (`invalid_recommendation`)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          description: Истекло время ожидания ответа агента (`analysis_timeout`)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+    get:
+      tags: [runs]
+      operationId: getRunAnalysis
+      summary: Прочитать предложение и решение оператора
+      description: Возвращает сохраненное предложение и решение без вызова Tool.
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Предложение найдено
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proposal'
+        '404':
+          description: Прогон или предложение не найдены (`run_not_found` или `proposal_not_found`)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /runs/{run_id}/analysis/{proposal_id}/decision:
+    post:
+      tags: [runs]
+      operationId: decideRunAnalysis
+      summary: Зафиксировать решение оператора по предложению
+      description: |
+        Сохраняет окончательное решение (`accept` или `reject`) с обязательным комментарием
+        и серверным временем UTC. Повтор с тем же выбором и комментарием возвращает прежний ответ.
+        Попытка изменить выбор или комментарий возвращает 409 `decision_conflict`.
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ProposalId'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionRequest'
+      responses:
+        '200':
+          description: Предложение с зафиксированным решением оператора
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proposal'
+        '404':
+          description: Прогон или предложение не найдены (`run_not_found` или `proposal_not_found`)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Попытка изменить ранее записанное решение (`decision_conflict`)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          description: Требуется заголовок Content-Type с типом application/json
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Некорректное тело решения, включая пустой комментарий (`invalid_params`)
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
   /tools:
     get:
       tags: [tools]
@@ -488,6 +653,17 @@ components:
       schema:
         type: string
         example: 5b1c8f0e-2d4a-4c1e-9f3a-7e2b6d0a1c11
+
+    ProposalId:
+      name: proposal_id
+      in: path
+      required: true
+      description: |
+        id предложения из ответа `POST /runs/{run_id}/analysis`. Неизвестный id или id,
+        принадлежащий другому прогону, дает 404 `proposal_not_found`.
+      schema:
+        type: string
+        example: df779189-45d0-468c-8fd1-346b526625a3
 
     IdempotencyKey:
       name: Idempotency-Key
@@ -656,6 +832,12 @@ components:
         - http_error
         - internal_error
         - service_unavailable
+        - proposal_not_found
+        - analysis_unavailable
+        - invalid_analysis_input
+        - decision_conflict
+        - invalid_recommendation
+        - analysis_timeout
 
     FieldError:
       type: object
@@ -1055,6 +1237,126 @@ components:
             db:
               type: string
               const: ok
+
+    AnalysisAction:
+      type: string
+      enum:
+        - review_matches
+        - check_selection
+        - check_availability
+        - manual_review
+
+    Evidence:
+      type: object
+      required: [field, value]
+      additionalProperties: false
+      properties:
+        field:
+          type: string
+          enum: [status, fetched, new_matches, error_code]
+        value:
+          oneOf:
+            - type: string
+            - type: integer
+              minimum: 0
+
+    Recommendation:
+      type: object
+      required: [action, reason, evidence, confidence]
+      additionalProperties: false
+      properties:
+        action:
+          $ref: '#/components/schemas/AnalysisAction'
+        reason:
+          type: string
+          minLength: 1
+        evidence:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Evidence'
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    DecisionChoice:
+      type: string
+      enum: [accept, reject]
+
+    DecisionRequest:
+      type: object
+      required: [choice, comment]
+      additionalProperties: false
+      properties:
+        choice:
+          $ref: '#/components/schemas/DecisionChoice'
+        comment:
+          type: string
+          minLength: 1
+
+    Decision:
+      type: object
+      required: [choice, comment, decided_at]
+      additionalProperties: false
+      properties:
+        choice:
+          $ref: '#/components/schemas/DecisionChoice'
+        comment:
+          type: string
+          minLength: 1
+        decided_at:
+          type: string
+          format: date-time
+
+    PendingProposal:
+      type: object
+      required: [run_id, proposal_id, created_at, status, recommendation, decision]
+      additionalProperties: false
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        proposal_id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          const: pending_operator
+        recommendation:
+          $ref: '#/components/schemas/Recommendation'
+        decision:
+          type: 'null'
+
+    ResolvedProposal:
+      type: object
+      required: [run_id, proposal_id, created_at, status, recommendation, decision]
+      additionalProperties: false
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        proposal_id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          const: decided
+        recommendation:
+          $ref: '#/components/schemas/Recommendation'
+        decision:
+          $ref: '#/components/schemas/Decision'
+
+    Proposal:
+      oneOf:
+        - $ref: '#/components/schemas/PendingProposal'
+        - $ref: '#/components/schemas/ResolvedProposal'
 
   examples:
     RunQueued:

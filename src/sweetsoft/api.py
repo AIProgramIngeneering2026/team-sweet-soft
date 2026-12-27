@@ -22,6 +22,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from sweetsoft.adapters.arena import DEFAULT_BASE_URL, DEFAULT_DEADLINE, DEFAULT_TIMEOUT, ArenaAdapter
+from sweetsoft.analysis import AnalysisService, DEFAULT_ANALYSIS_TIMEOUT, ProposalNotFound
+from sweetsoft.analysis_models import DecisionRequest, Proposal
 from sweetsoft.api_errors import APIError, CORRELATION_ID_HEADER, install_error_handling, validation_details
 from sweetsoft.api_models import Error, Health, Liveness, Run, RunList, ToolList
 from sweetsoft.core.dispatcher import Dispatcher, log_job_finished, recover_after_restart
@@ -29,11 +31,12 @@ from sweetsoft.core.errors import InvalidTransition
 from sweetsoft.core.job import Job, JobState
 from sweetsoft.core.registry import Registry
 from sweetsoft.core.store import Job as StoredJob
-from sweetsoft.core.tool import ParamError
+from sweetsoft.core.tool import ParamError, Tool
 from sweetsoft.event_log import application_logging, log_event
 from sweetsoft.storage import create_job_store
 from sweetsoft.storage.sql import SQLJobStore, SchemaVersionMismatch
 from sweetsoft.tools.ab_compare import AbCompare
+from sweetsoft.tools.arena_analysis_mock import MockArenaAnalysisTool
 from sweetsoft.tools.arena_sync import ArenaSync
 from sweetsoft.tools.sc2_replay_parser import SC2ReplayParser
 from sweetsoft.tools.series_summary import SeriesSummary
@@ -41,6 +44,7 @@ from sweetsoft.tools.series_summary import SeriesSummary
 MAX_BODY_BYTES = 100 * 1024 * 1024
 IDEMPOTENCY_KEY_PATTERN = r"^[!-~]+$"
 RUN_ID_PARAMETER = {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+PROPOSAL_ID_PARAMETER = {"name": "proposal_id", "in": "path", "required": True, "schema": {"type": "string"}}
 CORRELATION_HEADER = {CORRELATION_ID_HEADER: {
     "description": "Уникальный UUID, назначенный сервисом текущему HTTP-запросу",
     "schema": {"type": "string", "format": "uuid"},
@@ -63,6 +67,14 @@ def create_registry(store: SQLJobStore) -> Registry:
         deadline=float(os.environ.get("SWEETSOFT_ARENA_DEADLINE", str(DEFAULT_DEADLINE))),
     )
     return Registry([SeriesSummary(SC2ReplayParser()), AbCompare(store), ArenaSync(arena, store)])
+
+
+def create_analysis_tool() -> Tool:
+    return MockArenaAnalysisTool()
+
+
+def analysis_timeout() -> float:
+    return float(os.environ.get("SWEETSOFT_ANALYSIS_TIMEOUT", str(DEFAULT_ANALYSIS_TIMEOUT)))
 
 
 async def run_worker(store: SQLJobStore, registry: Registry, wake: asyncio.Event, stop: asyncio.Event) -> None:
@@ -98,6 +110,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             registry = create_registry(store)
             app.state.job_store = store
             app.state.registry = registry
+            app.state.analysis_tool = create_analysis_tool()
+            app.state.analysis_timeout = analysis_timeout()
             app.state.wake_worker = wake
             worker = asyncio.create_task(run_worker(store, registry, wake, stop))
             try:
@@ -165,7 +179,7 @@ def require_json_value(value: str) -> None:
     raise ValueError(f"Константа {value} недопустима в JSON")
 
 
-async def read_run_request(request: Request) -> CreateRunRequest:
+async def read_json_body(request: Request) -> bytearray:
     media_type = request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
     if media_type != "application/json":
         raise APIError(415, "unsupported_media_type", "Ожидается Content-Type: application/json")
@@ -174,6 +188,11 @@ async def read_run_request(request: Request) -> CreateRunRequest:
         if len(body) + len(chunk) > MAX_BODY_BYTES:
             raise APIError(413, "payload_too_large", "Тело запроса больше 100 МБ")
         body.extend(chunk)
+    return body
+
+
+async def read_run_request(request: Request) -> CreateRunRequest:
+    body = await read_json_body(request)
     return await run_in_threadpool(parse_run_request, body)
 
 
@@ -183,6 +202,22 @@ def parse_run_request(body: bytearray) -> CreateRunRequest:
         # Дополнительно отсекает числа за диапазоном float и суррогаты Unicode.
         json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
         return CreateRunRequest.model_validate(data)
+    except ValidationError as exc:
+        raise validation_details(exc.errors()) from None
+    except (UnicodeError, ValueError, RecursionError):
+        raise APIError.invalid_params([ParamError("body", "Ожидается корректный JSON")]) from None
+
+
+async def read_decision_request(request: Request) -> DecisionRequest:
+    body = await read_json_body(request)
+    return await run_in_threadpool(parse_decision_request, body)
+
+
+def parse_decision_request(body: bytearray) -> DecisionRequest:
+    try:
+        data = json.loads(body, parse_constant=require_json_value)
+        json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        return DecisionRequest.model_validate(data)
     except ValidationError as exc:
         raise validation_details(exc.errors()) from None
     except (UnicodeError, ValueError, RecursionError):
@@ -287,6 +322,24 @@ def normalized_run_id(run_id: str) -> str:
     return value
 
 
+def normalized_proposal_id(proposal_id: str) -> str:
+    try:
+        value = str(UUID(proposal_id))
+    except ValueError:
+        raise ProposalNotFound() from None
+    if value != proposal_id.lower():
+        raise ProposalNotFound()
+    return value
+
+
+def analysis_service(request: Request) -> AnalysisService:
+    return AnalysisService(
+        request.app.state.job_store,
+        request.app.state.analysis_tool,
+        timeout=request.app.state.analysis_timeout,
+    )
+
+
 @app.get(
     "/runs/{run_id}", operation_id="getRun", tags=["runs"],
     response_model=Run, responses=api_responses(404, 500, 503),
@@ -324,6 +377,76 @@ def cancel_run(request: Request) -> dict:
     if job.history[-1].from_state != JobState.RUNNING:
         log_job_finished(job)
     return run_payload(job)
+
+
+@app.post(
+    "/runs/{run_id}/analysis", operation_id="analyzeRun", tags=["runs"],
+    response_model=Proposal, responses=api_responses(404, 409, 500, 502, 503, 504),
+    openapi_extra={"parameters": [RUN_ID_PARAMETER]},
+)
+async def analyze_run(request: Request) -> Proposal:
+    run_id = normalized_run_id(request.path_params["run_id"])
+    request.state.job_id = run_id
+    service = analysis_service(request)
+    try:
+        proposal = await run_in_threadpool(
+            service.analyze_run, run_id, correlation_id=request.state.correlation_id,
+        )
+    except KeyError:
+        raise APIError.run_not_found() from None
+    request.state.proposal_id = str(proposal.proposal_id)
+    return proposal
+
+
+@app.get(
+    "/runs/{run_id}/analysis", operation_id="getRunAnalysis", tags=["runs"],
+    response_model=Proposal, responses=api_responses(404, 500, 503),
+    openapi_extra={"parameters": [RUN_ID_PARAMETER]},
+)
+def get_run_analysis(request: Request) -> Proposal:
+    run_id = normalized_run_id(request.path_params["run_id"])
+    request.state.job_id = run_id
+    service = analysis_service(request)
+    try:
+        proposal = service.get_analysis(run_id)
+    except KeyError:
+        raise APIError.run_not_found() from None
+    request.state.proposal_id = str(proposal.proposal_id)
+    return proposal
+
+
+@app.post(
+    "/runs/{run_id}/analysis/{proposal_id}/decision", operation_id="decideRunAnalysis", tags=["runs"],
+    response_model=Proposal, responses=api_responses(404, 409, 413, 415, 422, 500, 503),
+    openapi_extra={
+        "parameters": [RUN_ID_PARAMETER, PROPOSAL_ID_PARAMETER],
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": DecisionRequest.model_json_schema()}},
+        },
+    },
+)
+async def decide_run_analysis(request: Request) -> Proposal:
+    payload = await read_decision_request(request)
+    run_id = normalized_run_id(request.path_params["run_id"])
+    request.state.job_id = run_id
+    raw_proposal_id = request.path_params["proposal_id"]
+    service = analysis_service(request)
+
+    def apply_decision() -> Proposal:
+        store = request.app.state.job_store
+        store.check_health()
+        try:
+            store.get(run_id)
+        except KeyError:
+            raise APIError.run_not_found() from None
+        proposal_id = normalized_proposal_id(raw_proposal_id)
+        request.state.proposal_id = proposal_id
+        return service.record_decision(
+            run_id, proposal_id, payload, correlation_id=request.state.correlation_id,
+        )
+
+    return await run_in_threadpool(apply_decision)
 
 
 @app.get("/tools", operation_id="listTools", tags=["tools"], response_model=ToolList, responses=api_responses(500))

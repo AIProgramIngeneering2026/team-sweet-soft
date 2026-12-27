@@ -125,7 +125,7 @@ API по умолчанию доступен на `http://127.0.0.1:8000`. `GET 
 
 `GET /health/live` возвращает `200 {"status":"ok"}`, пока HTTP-приложение отвечает. Проверка не обращается к БД и AI Arena.
 
-`GET /health/ready` и прежний `GET /health` сверяют ревизии Alembic и читают таблицы `jobs`, `job_transitions` и `arena_matches`. При успехе ответ содержит `200 {"status":"ok","checks":{"db":"ok"}}`. При недоступной БД, отсутствии таблицы или неверной ревизии ответ содержит `503` и код `service_unavailable`. AI Arena нужна только для отдельных прогонов, поэтому ее отказ не меняет готовность сервиса.
+`GET /health/ready` и прежний `GET /health` сверяют ревизии Alembic и читают таблицы `jobs`, `job_transitions`, `arena_matches`, `analysis_proposals` и `analysis_decisions`. При успехе ответ содержит `200 {"status":"ok","checks":{"db":"ok"}}`. При недоступной БД, отсутствии таблицы или неверной ревизии ответ содержит `503` и код `service_unavailable`. AI Arena нужна только для отдельных прогонов, поэтому ее отказ не меняет готовность сервиса.
 
 Для проверки используйте отдельное тестовое окружение Compose без активных заданий. Команды ниже останавливают только тестовую БД. Сравните идентификатор и время запуска API до и после проверки.
 
@@ -165,28 +165,38 @@ curl -fsS "http://127.0.0.1:8000/runs/$job_id"
 
 План и контракт описаны в [docs/p8-plan.md](docs/p8-plan.md) и [docs/p8-contract.md](docs/p8-contract.md). Mock-агент (`MockArenaAnalysisTool`) работает локально без LLM, внешних API и ключей. Настройки таймаута и конкурентности задаются через `SWEETSOFT_ANALYSIS_TIMEOUT` и `SWEETSOFT_ANALYSIS_MAX_CONCURRENCY` (примеры в [`.env.example`](.env.example)).
 
-Запустите сервис из чистого клона (`docker compose up --build --wait` или локально через `alembic upgrade head` и `uvicorn sweetsoft.api:app`), создайте тестовый завершённый прогон (например, через `python -m sweetsoft.demo_transfer` или `POST /runs`) и выполните демонстрацию через HTTP:
+Запустите сервис из чистого клона через Docker Compose (внутри уже подняты PostgreSQL и локальный `fake-arena`, поэтому работают и `POST /runs`, и `demo_transfer`):
 
 ```bash
-# 1. Создать завершённый тестовый Job без обращения к AI Arena (при PostgreSQL в Compose)
+# 1. Поднять стек и дождаться готовности /health/ready
+docker compose up --build --wait
+
+# 2. Создать завершённый тестовый Job без обращения к AI Arena
+#    (demo_transfer работает только с PostgreSQL, не с SQLite)
 run_id=$(docker compose exec -T api python -m sweetsoft.demo_transfer)
 
-# 2. Запросить анализ (возвращает предложение со статусом pending_operator)
+# 3. Запросить анализ (возвращает предложение со статусом pending_operator)
 curl -fsS -X POST "http://127.0.0.1:8000/runs/$run_id/analysis"
 
-# 3. Прочитать предложение (обычный GET анализ не запускает)
+# 4. Прочитать предложение (обычный GET анализ не запускает)
 curl -fsS "http://127.0.0.1:8000/runs/$run_id/analysis"
 
-# 4. Подставьте proposal_id из шага 2 и зафиксируйте решение оператора
+# 5. Подставьте proposal_id из шага 3 и зафиксируйте решение оператора
 proposal_id="<proposal_id>"
 curl -fsS -X POST "http://127.0.0.1:8000/runs/$run_id/analysis/$proposal_id/decision" \
   -H "Content-Type: application/json" \
   -d '{"choice":"accept","comment":"Сверю выборку матчей вручную"}'
+
+# 6. Проверить сохранённые decision/decided_at и неизменность исходного Job
+curl -fsS "http://127.0.0.1:8000/runs/$run_id/analysis"
+curl -fsS "http://127.0.0.1:8000/runs/$run_id"
 ```
+
+Для локального запуска без Docker на SQLite (`alembic upgrade head` и `uvicorn sweetsoft.api:app`) не используйте `demo_transfer` (она требует PostgreSQL), а для `arena_sync` задайте `SWEETSOFT_ARENA_BASE_URL` на локальный fake-сервер, иначе запрос уйдёт на `https://aiarena.net`.
 
 Принятие фиксирует только согласие оператора. Исходный `GET /runs/$run_id` не меняется, повторный запуск `arena_sync` не выполняется.
 
-В журнале (`docker compose logs api`) запрос анализа и решение оператора имеют разные `correlation_id`, но общие `job_id` и `proposal_id` (события `analysis_proposal_created`, `analysis_proposal_returned`, `analysis_decision_saved`, при отказе — `analysis_rejected` с полем `reason`, при конфликте — `analysis_decision_conflict`). Секреты и текст комментария оператора в журнал не пишутся.
+В журнале (`docker compose logs api`) запрос анализа и решение оператора имеют разные `correlation_id`, но общие `job_id` и `proposal_id` (события `analysis_proposal_created`, `analysis_proposal_returned`, `analysis_decision_saved`, при отказе — `analysis_rejected` с полем `reason`, при конфликте — `analysis_decision_conflict`, подробнее в [docs/logging.md](docs/logging.md)). Секреты и текст комментария оператора в журнал не пишутся.
 
 Для запуска только тестов практики 8:
 
